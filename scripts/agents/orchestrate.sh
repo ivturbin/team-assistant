@@ -21,10 +21,12 @@ usage() {
 Команды:
   up [--ready] [--dry-run] [--architect-model M] [--coder-model M] [N...]
        Пакетный запуск Issues (явные номера = намерение запуска). До MAX_PARALLEL
-       активных потоков; лишние — очередь. Идемпотентно.
+       активных потоков; лишние — очередь, watch продвигает её автоматически при
+       освобождении слотов. Идемпотентно.
   attach            tmux attach к сессии команды.
   status            Состояние всех отслеживаемых Issues.
-  watch             Цикл синхронизации GitHub labels/state -> переходы этапов.
+  watch             Цикл синхронизации GitHub labels/state -> переходы этапов,
+                    остановка реализации при аннулировании ревизии, продвижение очереди.
   replan N          Вернуть Issue на повторное планирование (новая ревизия плана).
   retry N           Повторить blocked/failed поток после устранения причины.
   doctor            Проверить окружение и целостность без изменений.
@@ -58,12 +60,18 @@ launch_issue() { # <N> — подготовка worktree/сессии/окна �
   wt="$(worktree_path "$n")"
 
   if [ "${DRY_RUN:-0}" = "1" ]; then
-    log "dry-run #$n: git worktree add -b $branch $wt origin/main; сессия+окно issue-$n; label agent:planning"
+    log "dry-run #$n: git fetch origin && git worktree add -b $branch $wt origin/main; сессия+окно issue-$n; label agent:planning"
     return 0
   fi
 
-  "$GIT_BIN" -C "$REPO_ROOT" fetch origin >/dev/null 2>&1 \
-    || warn "git fetch origin не удалось — работаю от локального origin/main"
+  # Строгий fetch для НОВОЙ Issue: при недоступном origin база origin/main может быть
+  # устаревшей — запуск останавливается с явной диагностикой, а не продолжается вслепую.
+  if ! worktree_registered "$wt"; then
+    if ! "$GIT_BIN" -C "$REPO_ROOT" fetch origin >/dev/null 2>&1; then
+      block_issue "$n" "git-fetch" "git fetch origin не выполнен — запуск остановлен, чтобы не создавать worktree от потенциально устаревшего origin/main. Проверьте сеть/доступ и повторите 'orchestrate.sh up $n'."
+      return 1
+    fi
+  fi
   worktree_add "$n" "$branch"
 
   WORKTREE="$wt"; BRANCH="$branch"; PR_URL=""; APPROVED_REVISION=""
@@ -143,11 +151,11 @@ cmd_up_impl() {
   local n queued=0
   for n in "$@"; do
     state_init "$n"
-    [ -n "$ARCHITECT_MODEL_OPT" ] && ARCHITECT_MODEL="$ARCHITECT_MODEL_OPT"
-    [ -n "$CODER_MODEL_OPT" ] && CODER_MODEL="$CODER_MODEL_OPT"
+    [ -n "${ARCHITECT_MODEL_OPT:-}" ] && ARCHITECT_MODEL="$ARCHITECT_MODEL_OPT"
+    [ -n "${CODER_MODEL_OPT:-}" ] && CODER_MODEL="$CODER_MODEL_OPT"
     state_save "$n"
     if [ "$STATE" = "done" ]; then log "Issue #$n уже завершён (done) — пропуск"; continue; fi
-    if [ "$DRY_RUN" = "0" ] && ! issue_is_open "$n"; then
+    if [ "${DRY_RUN:-0}" = "0" ] && ! issue_is_open "$n"; then
       warn "Issue #$n не открыт в GitHub — запуск пропущен, причина видна в status"
       if [ -z "$STATE" ]; then
         state_set_stage blocked; BLOCK_REASON="issue-not-open"
@@ -211,6 +219,7 @@ coder_fix_prompt() { # <N>
 
 block_issue() { # <N> <reason> <text>
   local n="$1" reason="$2" text="$3"
+  stop_active_run "$n" "$SESSION_ID"
   PREV_STATE="$STATE"
   state_set_stage blocked
   BLOCK_REASON="$reason"
@@ -306,7 +315,8 @@ watch_tick() { # <N> — один шаг конечного автомата
     ready)
       local active; active="$(count_active_flows)"
       if [ "$active" -lt "$MAX_PARALLEL" ]; then
-        log "Issue #$n: освободился слот — выполните 'orchestrate.sh up $n' для запуска из очереди"
+        log "Issue #$n: освободился слот — автоматически запускаю из очереди"
+        cmd_up_impl "$n"
       fi ;;
     new|done|approved|changes_requested|failed)
       : ;;
@@ -327,7 +337,7 @@ watch_tick() { # <N> — один шаг конечного автомата
 }
 
 detect_plan() { # <N> — обновить PLAN_REVISION/PLAN_COMMENT_ID; аннулирование устаревшего approved
-  local n="$1" out rev cid changed=0
+  local n="$1" out rev cid changed=0 old_state="$STATE" old_rev="$PLAN_REVISION"
   out="$(latest_plan "$n")"
   [ -z "$out" ] && return 1
   read -r rev cid <<<"$out"
@@ -344,10 +354,17 @@ detect_plan() { # <N> — обновить PLAN_REVISION/PLAN_COMMENT_ID; анн
       if [ "$STATE" = "implementing" ] || [ "$STATE" = "pr_ready" ] || [ "$STATE" = "review" ]; then
         PREV_STATE="$STATE"
       fi
+      # Критично: если реализация по устаревшей ревизии ещё исполняется — остановить
+      # (interrupt сессии + завершение клиента). Незакоммиченные изменения сохраняются,
+      # автоматического отката нет.
+      if [ "$old_state" = "implementing" ] || [ "$old_state" = "review" ]; then
+        stop_active_run "$n" "$SESSION_ID"
+        comment_issue "$n" "Реализация revision $old_rev остановлена оркестратором: опубликована новая revision $rev и утверждение аннулировано. Незакоммиченные изменения в worktree сохранены, продолжение работы по старому плану запрещено. Требуется утверждение актуальной ревизии."
+      fi
       add_label "$n" agent:plan-review
       state_set_stage plan_review
       state_save "$n"
-      log "Issue #$n: опубликована revision $rev — прежнее утверждение аннулировано, требуется повторное согласование"
+      log "Issue #$n: опубликована revision $rev — прежнее утверждение аннулировано, реализация остановлена, требуется повторное согласование"
     fi
   fi
   return 0
@@ -380,6 +397,7 @@ handle_implementing() { # <N>
   stop="$(latest_stop_marker "$n")"
   case "$stop" in
     replan)
+      stop_active_run "$n" "$SESSION_ID"
       remove_label "$n" agent:approved
       remove_label "$n" agent:implementing
       APPROVED_REVISION=""
@@ -476,6 +494,7 @@ cmd_replan_impl() {
     *) die "replan невозможен из состояния '$STATE'" ;;
   esac
   [ -n "$SESSION_ID" ] && oc_session_alive "$SESSION_ID" || die "сессия Issue #$n недоступна"
+  stop_active_run "$n" "$SESSION_ID"
   remove_label "$n" agent:approved
   APPROVED_REVISION=""
   remove_label "$n" agent:implementing
@@ -504,14 +523,18 @@ cmd_retry_impl() {
     blocked|failed) : ;;
     *) die "retry применим только к blocked/failed (текущее: $STATE)" ;;
   esac
+  # Сбой на этапе запуска (нет предыдущего этапа): полный повторный запуск с нуля,
+  # включая строгий git fetch.
+  if [ -z "$PREV_STATE" ]; then
+    remove_label "$n" agent:blocked
+    cmd_up_impl "$n"
+    return 0
+  fi
   local deps; deps="$(blocking_deps "$n")"
   if [ "$BLOCK_REASON" = "dependency" ] && [ -n "$deps" ]; then
     die "зависимости всё ещё открыты: $deps"
   fi
   unblock_restore "$n"
-  if [ "$STATE" = "implementing" ]; then
-    start_coder "$n"
-  fi
 }
 
 cmd_models() {
@@ -557,6 +580,7 @@ cmd_doctor() {
     fi
   }
   gh_repo_probe() { ( GH_REPO=""; detect_gh_repo >/dev/null 2>&1 ); }
+  quiet() { "$@" >/dev/null 2>&1; }
   check "bash >= 4"              test "${BASH_VERSINFO[0]}" -ge 4
   check "git"                    require_cmd "$GIT_BIN"
   check "gh"                     require_cmd "$GH"
@@ -564,8 +588,8 @@ cmd_doctor() {
   check "opencode"               require_cmd "$OPENCODE_BIN"
   check "flock"                  require_cmd flock
   check "timeout"                require_cmd timeout
-  check "gh auth"                "$GH" auth status >/dev/null 2>&1
-  check "opencode service (api)" "$OPENCODE_BIN" api get /api/info >/dev/null 2>&1
+  check "gh auth"                quiet "$GH" auth status
+  check "opencode service (api)" quiet "$OPENCODE_BIN" api get /api/info
   check "repo origin"            "$GIT_BIN" -C "$REPO_ROOT" remote get-url origin >/dev/null 2>&1
   check "GH_REPO из origin"      gh_repo_probe
   check "state dir writable"     bash -c "mkdir -p '$STATE_DIR' && touch '$STATE_DIR/.doctor'" 

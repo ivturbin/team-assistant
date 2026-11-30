@@ -103,6 +103,14 @@ Before ANY edit, verify the approved plan revision:
 Implementation rules:
 - Implement exactly the approved plan revision. The plan comment is the source of
   truth — re-read it, do not rely on session memory or guesses.
+- BEFORE each `git commit` and BEFORE each `git push`, re-verify that the plan is
+  still approved for your revision: `gh issue view <N> --json labels,comments` must
+  show that no `<!-- agent-plan issue=<N> revision=R -->` with R greater than your
+  approved revision exists, and that the issue has not been moved back to
+  `agent:plan-review` without a fresh `agent:approved` for a newer revision. If the
+  check fails, STOP immediately: do not commit or push anything further. Keep all
+  existing worktree changes intact — never reset, clean or revert them automatically;
+  publish `<!-- agent-stop issue=<N> kind=replan -->` with a short note and wait.
 - Work in the current git worktree and its feature branch. Inspect `git status` and
   `git diff` first: uncommitted work from a previous run must be continued, never
   discarded.

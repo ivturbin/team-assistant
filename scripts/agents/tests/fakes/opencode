@@ -93,6 +93,11 @@ def main():
                 sessions[sid]["agent"] = payload["agent"]
             elif action == "model":
                 sessions[sid]["model"] = payload["model"]
+            elif action == "interrupt":
+                sessions[sid]["interrupted"] = True
+                save("sessions.json", sessions)
+                print('{"interrupted":true}')
+                return 0
         save("sessions.json", sessions)
         print(json.dumps({"data": sessions[sid]}))
         return 0

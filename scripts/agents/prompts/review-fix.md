@@ -10,6 +10,11 @@
 4. Иначе: внеси изменения, обнови тесты, `mvn clean package`, коммиты автором
    `AI <have@no.mail>`, push в текущую feature-ветку, обнови PR и добавь комментарий
    с кратким списком исправленных замечаний.
+5. ПЕРЕД КАЖДЫМ коммитом и push повторно проверяй `gh issue view {{ISSUE}} --json labels,comments`:
+   если опубликована plan-revision больше {{REVISION}} или Issue вернулась в `agent:plan-review`
+   без нового `agent:approved` — остановись, ничего не коммить/пушь по устаревшему плану,
+   изменения в worktree сохрани (не откатывай), опубликуй
+   `<!-- agent-stop issue={{ISSUE}} kind=replan -->`.
 
 Запрещено: менять labels, редактировать план, merge, push в main, destructive Git,
 выход за утверждённый scope.

@@ -51,9 +51,16 @@ review → changes-requested / ready-to-merge → merge (human) → done`
 Rules:
 - Explicitly passed issue numbers are sufficient intent to start; `agent:ready` is not
   required.
-- Publishing a newer plan revision invalidates the previous `agent:approved`.
-- At most `MAX_PARALLEL` (default 3) streams run; extra Issues stay queued with a visible
-  reason in `status`.
+- Publishing a newer plan revision invalidates the previous `agent:approved` AND
+  stops the in-flight Coder (session interrupt + client process termination). Existing
+  worktree changes are kept; nothing is auto-reverted. The Coder additionally
+  re-verifies the revision before every commit/push.
+- Launching a new Issue requires a successful `git fetch origin`; on fetch failure the
+  launch stops with `agent:blocked` (reason `git-fetch`) instead of silently basing the
+  work on a possibly stale `origin/main`.
+- At most `MAX_PARALLEL` (default 3) streams run; extra Issues stay queued, and `watch`
+  advances the queue automatically when a slot frees (re-run `up` to add new Issues or
+  to trigger progression immediately).
 - Closing an Issue automatically sets `agent:done`.
 - Dependencies are read from the `## Зависимости` section of the Issue body (`#NNN`
   references); open dependencies block implementation, not planning.

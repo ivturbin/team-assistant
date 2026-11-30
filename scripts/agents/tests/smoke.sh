@@ -225,17 +225,23 @@ expect_eq "close -> done" "done" "$(state_get 13 STATE)"
 if gh_calls | grep -qF -- "--add-label agent:done"; then ok "agent:done выставлен оркестратором при закрытии"; else bad "agent:done не выставлен"; fi
 if gh_calls | grep -qF -- "--remove-label agent:ready-to-merge"; then ok "активные human-labels сняты при закрытии"; else bad "ready-to-merge не снят"; fi
 
-# ============ S2: привязка утверждения к ревизии ============
-begin "S2 новая ревизия аннулирует agent:approved"
+# ============ S2: привязка утверждения к ревизии + остановка активной реализации ============
+begin "S2 новая ревизия аннулирует agent:approved и останавливает реализацию"
 new_env
 seed_issue 14 "Cart API" "text"
 orch up 14 >/dev/null 2>&1
+SID14="$(state_get 14 SESSION_ID)"
 add_comment 14 2101 "<!-- agent-plan issue=14 revision=1 -->
 План v1."
 tick 14 >/dev/null
 human_label 14 agent:approved
 tick 14 >/dev/null
 expect_eq "implementing rev1" "implementing" "$(state_get 14 STATE)"
+# имитируем живую реализацию: фоновый процесс-агент + запись pid как в оркестраторе
+sleep 60 &
+FAKE_AGENT_PID=$!
+printf '%s' "$FAKE_AGENT_PID" > "$STATE_DIR/run-issue-14.pid"
+PROMPTS_BEFORE="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$SID14']['prompts']))")"
 add_comment 14 2102 "<!-- agent-plan issue=14 revision=2 -->
 План v2 после замечаний."
 tick 14 >/dev/null
@@ -243,6 +249,21 @@ expect_eq "новая ревизия -> plan_review" "plan_review" "$(state_get 
 expect_eq "PLAN_REVISION=2" "2" "$(state_get 14 PLAN_REVISION)"
 expect_eq "APPROVED_REVISION очищен" "" "$(state_get 14 APPROVED_REVISION)"
 if gh_calls | grep -qF -- "issue edit 14 --remove-label agent:approved"; then ok "старый agent:approved снят оркестратором"; else bad "agent:approved не снят"; fi
+sleep 1
+if kill -0 "$FAKE_AGENT_PID" 2>/dev/null; then
+  bad "процесс агента не остановлен при аннулировании ревизии"
+  kill "$FAKE_AGENT_PID" 2>/dev/null
+else ok "активная реализация остановлена (процесс агента завершён)"; fi
+if [ -f "$STATE_DIR/run-issue-14.pid" ]; then bad "pid-файл не удалён"; else ok "pid-файл очищен"; fi
+if grep -qF "api post /api/session/$SID14/interrupt" "$FAKE_DATA/opencode-calls.log"; then
+  ok "выполнен interrupt сессии (серверная остановка, worktree не трогается)"
+else bad "interrupt сессии не вызывался"; fi
+if gh_calls | grep -qF -- "issue comment 14"; then ok "оркестратор известил Issue об остановке"; else bad "нет комментария об остановке"; fi
+PROMPTS_AFTER="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$SID14']['prompts']))")"
+expect_eq "новые промпты Coder не отправлялись" "$PROMPTS_BEFORE" "$PROMPTS_AFTER"
+tick 14 >/dev/null
+PROMPTS_AFTER2="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$SID14']['prompts']))")"
+expect_eq "без утверждения реализация не перезапускается" "$PROMPTS_BEFORE" "$PROMPTS_AFTER2"
 # ре-утверждение новой ревизии
 human_label 14 agent:approved
 tick 14 >/dev/null
@@ -250,7 +271,7 @@ expect_eq "утверждение rev2 работает" "implementing" "$(state
 expect_eq "APPROVED_REVISION=2" "2" "$(state_get 14 APPROVED_REVISION)"
 
 # ============ S3: запреты ============
-begin "S3 gh_safe и human-labels"
+begin "S3 gh_safe, human-labels и статические guards Coder"
 if bash -c "source '$AGENTS_DIR/lib.sh'; add_label 13 agent:approved" >/dev/null 2>&1; then
   bad "add_label agent:approved не заблокирован"
 else ok "add_label agent:approved заблокирован (только человек)"; fi
@@ -269,6 +290,15 @@ else ok "gh_safe запрещает прямой gh api"; fi
 badlines="$(grep -RnE 'pr merge' "$AGENTS_DIR" --include='*.sh' \
   | grep -v tests/ | grep -vE 'FORBIDDEN|# |\*|запрещ|merge PR' || true)"
 if [ -z "$badlines" ]; then ok "в скриптах нет merge-команд (только запреты)"; else bad "найдены merge-вызовы: $badlines"; fi
+# Coder обязан повторно проверять актуальность ревизии перед commit/push и не откатывать worktree
+if grep -q "BEFORE each" "$REPO_SRC/.opencode/agents/issue-coder.md" \
+   && grep -q "never reset, clean or revert" "$REPO_SRC/.opencode/agents/issue-coder.md"; then
+  ok "agent-файл issue-coder содержит pre-commit/push re-check и запрет отката"
+else bad "в issue-coder.md нет обязательной повторной проверки перед commit/push"; fi
+if grep -q "ПЕРЕД КАЖДЫМ" "$AGENTS_DIR/prompts/coder.md" \
+   && grep -q "ПЕРЕД КАЖДЫМ" "$AGENTS_DIR/prompts/review-fix.md"; then
+  ok "промпты coder/review-fix содержат повторную проверку перед commit/push"
+else bad "в промптах отсутствует повторная проверка"; fi
 
 # ============ S4: зависимости ============
 begin "S4 незакрытая зависимость блокирует реализацию, закрытие снимает блок"
@@ -305,8 +335,8 @@ expect_eq "рабочий поток запущен" "planning" "$(state_get 13 
 expect_eq "битый поток помечен" "blocked" "$(state_get 99 STATE)"
 expect_eq "причина: issue-not-open" "issue-not-open" "$(state_get 99 BLOCK_REASON)"
 
-# ============ S6: очередь при >3 ============
-begin "S6 более трёх Issues: первые три стартуют, остальные в очереди"
+# ============ S6: очередь при >3 + автопродвижение ============
+begin "S6 более трёх Issues: первые три стартуют, остальные в очереди и продвигаются автоматически"
 new_env
 for i in 21 22 23 24; do seed_issue $i "Task $i" "text"; done
 orch up 21 22 23 24 >/dev/null 2>&1
@@ -316,21 +346,30 @@ expect_eq "23 planning" "planning" "$(state_get 23 STATE)"
 expect_eq "24 в очереди" "ready" "$(state_get 24 STATE)"
 expect_eq "позиция очереди" "1" "$(state_get 24 QUEUE_POSITION)"
 if gh_calls | grep -qF -- "issue edit 24 --add-label agent:ready"; then ok "очередь помечена agent:ready"; else bad "agent:ready для очереди не выставлен"; fi
+# освобождение слота: 21 закрывается -> done, очередь продвигается watch'ем автоматически
+close_issue 21
+tick 21 >/dev/null
+expect_eq "21 done" "done" "$(state_get 21 STATE)"
+tick 24 >/dev/null
+expect_eq "24 автоматически запущен из очереди" "planning" "$(state_get 24 STATE)"
+if [ -n "$(state_get 24 SESSION_ID)" ]; then ok "для 24 создана сессия"; else bad "сессия 24 не создана"; fi
+if [ -d "$WORKTREES_ROOT/issue-24" ]; then ok "для 24 создан worktree"; else bad "worktree 24 не создан"; fi
+if gh_calls | grep -qF -- "issue edit 24 --add-label agent:planning"; then ok "24 переведена в agent:planning"; else bad "agent:planning для 24 не выставлен"; fi
 
 # ============ S7: идемпотентность повторного up ============
 begin "S7 повторный up не создаёт дубликаты"
 NS_BEFORE="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))))")"
 WT_BEFORE="$("$GIT_BIN" -C "$REPO_ROOT" worktree list | wc -l)"
-SID21="$(state_get 21 SESSION_ID)"
-orch up 21 >/dev/null 2>&1
+SID22="$(state_get 22 SESSION_ID)"
+orch up 22 >/dev/null 2>&1
 NS_AFTER="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))))")"
 WT_AFTER="$("$GIT_BIN" -C "$REPO_ROOT" worktree list | wc -l)"
 expect_eq "сессии не удвоены" "$NS_BEFORE" "$NS_AFTER"
 expect_eq "worktree не удвоены" "$WT_BEFORE" "$WT_AFTER"
-expect_eq "та же SESSION_ID" "$SID21" "$(state_get 21 SESSION_ID)"
-expect_eq "state не сброшен" "planning" "$(state_get 21 STATE)"
-NW="$(python3 -c "import json;print(json.load(open('$FAKE_DATA/tmux.json'))['$TMUX_SESSION']['windows'].count('issue-21'))")"
-expect_eq "одно окно issue-21" "1" "$NW"
+expect_eq "та же SESSION_ID" "$SID22" "$(state_get 22 SESSION_ID)"
+expect_eq "state не сброшен" "planning" "$(state_get 22 STATE)"
+NW="$(python3 -c "import json;print(json.load(open('$FAKE_DATA/tmux.json'))['$TMUX_SESSION']['windows'].count('issue-22'))")"
+expect_eq "одно окно issue-22" "1" "$NW"
 
 # ============ S8: labels ещё не созданы ============
 begin "S8 при отсутствии agent-labels в репозитории запуск продолжается без меток"
@@ -361,6 +400,35 @@ expect_eq "создано ровно 11 меток" "11" "$NL"
 if "$AGENTS_DIR/setup-labels.sh" >/dev/null 2>&1 && NL2="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/labels.json'))))")" && [ "$NL" = "$NL2" ]; then
   ok "повторный запуск идемпотентен"
 else bad "повторный setup-labels изменил набор"; fi
+
+# ============ S11: недоступный origin останавливает запуск новой Issue ============
+begin "S11 ошибка git fetch — запуск останавливается, устаревшая база не используется"
+new_env
+cat > "$ENV_ROOT/bin/git-strict" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  if [ "$a" = "fetch" ]; then
+    echo "fatal: unable to access origin (injected)" >&2
+    exit 128
+  fi
+done
+exec git "$@"
+EOF
+chmod +x "$ENV_ROOT/bin/git-strict"
+export GIT_BIN="$ENV_ROOT/bin/git-strict"
+seed_issue 51 "Fetch strict" "text"
+orch up 51 >/dev/null 2>&1
+expect_eq "blocked из-за fetch" "blocked" "$(state_get 51 STATE)"
+expect_eq "причина git-fetch" "git-fetch" "$(state_get 51 BLOCK_REASON)"
+if [ -d "$WORKTREES_ROOT/issue-51" ]; then bad "worktree создан вопреки ошибке fetch"; else ok "worktree не создан"; fi
+NS="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))))")"
+expect_eq "сессия не создана" "0" "$NS"
+if gh_calls | grep -qF -- "issue comment 51"; then ok "диагностика опубликована в Issue"; else bad "нет комментария с диагностикой"; fi
+unset GIT_BIN
+export GIT_BIN=git
+# retry после восстановления доступа — полный повторный запуск (PREV_STATE пуст)
+orch retry 51 >/dev/null 2>&1 || true
+expect_eq "retry: повторный запуск с нуля" "planning" "$(state_get 51 STATE)"
 
 echo
 echo "Итог smoke: PASS=$PASS FAIL=$FAIL"

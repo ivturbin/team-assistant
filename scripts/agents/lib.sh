@@ -336,6 +336,27 @@ oc_extract_session_id() { # <log>
   grep -oE 'ses_[A-Za-z0-9]+' "$1" 2>/dev/null | head -1 || true
 }
 
+# Безопасная остановка активной работы агента в сессии (используется при аннулировании
+# утверждённой ревизии, блокировках и перепланировании). Изменения в worktree НЕ
+# откатываются: прерывается только исполнение (interrupt на сервере) и клиентский процесс.
+stop_active_run() { # <N> <SID>
+  local n="$1" sid="$2" pidf pid
+  if [ -n "$sid" ]; then
+    "$OPENCODE_BIN" api post "/api/session/$sid/interrupt" >/dev/null 2>&1 || true
+  fi
+  pidf="$STATE_DIR/run-issue-$n.pid"
+  if [ -f "$pidf" ]; then
+    pid="$(cat "$pidf" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      sleep 1
+      kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+      log "Issue #$n: клиентский процесс агента (pid $pid) остановлен"
+    fi
+    rm -f "$pidf"
+  fi
+}
+
 # --- Git / worktree (без destructive-команд, чужие ветки не трогаем) ---
 issue_slug() {
   echo "$1" | tr '[:upper:]' '[:lower:]' \
