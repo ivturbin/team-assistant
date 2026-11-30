@@ -711,6 +711,64 @@ if bash "$PP" >/dev/null 2>&1; then bad "fix-режим пропустил push 
 # TOCTOU-документация: guard проверяет GitHub в момент запуска хука (не атомарно с коммитом)
 if grep -q "TOCTOU" "$REPO_SRC/scripts/agents/prompts/plan-guard.sh"; then ok "TOCTOU-окно задокументировано в guard"; else bad "нет документации TOCTOU"; fi
 
+begin "S2f interrupt OK и клиент завершён, но GET /api/session/active недоступен: остановка НЕ подтверждена (неопределимость != отсутствие)"
+new_env
+export STOP_WAIT=2
+human_stop_setup 18
+SID18="$(state_get 18 SESSION_ID)"
+kill "$STOP_SIM_PID" 2>/dev/null
+wait "$STOP_SIM_PID" 2>/dev/null
+rm -f "$STATE_DIR/run-issue-18.pid"          # клиент уже завершён
+python3 - "$FAKE_DATA" "$SID18" <<'EOF'      # interrupt сейчас успешен: пометим idle,
+import json, sys                             # чтобы сбой показал именно GET active
+p, sid = sys.argv[1:3]
+f = p + "/sessions.json"
+d = json.load(open(f))
+d[sid]["busy"] = False
+json.dump(d, open(f, "w"))
+EOF
+add_comment 18 2701 "<!-- agent-plan issue=18 revision=2 -->
+План v2 для 18."
+export FAKE_ACTIVE_FAIL=1
+tick 18 >/dev/null
+unset FAKE_ACTIVE_FAIL
+expect_eq "S2f: blocked, а не plan_review" "blocked" "$(state_get 18 STATE)"
+case "$(state_get 18 BLOCK_REASON)" in
+  *stop-failed*) ok "S2f: ошибка GET active не трактована как «сессии нет» (stop-failed)" ;;
+  *) bad "S2f: BLOCK_REASON=$(state_get 18 BLOCK_REASON)" ;;
+esac
+if python3 -c "
+import json,sys
+d=json.load(open('$FAKE_DATA/issues.json'))
+sys.exit(1 if any('остановка ПОДТВЕРЖДЕНА' in c['body'] for c in d['18']['comments']) else 0)"; then ok "S2f: ложного подтверждения нет"; else bad "S2f: заявлено об успешной остановке"; fi
+# после восстановления API retry корректно завершает прерванный переход
+orch retry 18 >/dev/null 2>&1 || true
+expect_eq "S2f: retry после восстановления GET active -> plan_review" "plan_review" "$(state_get 18 STATE)"
+human_label 18 agent:approved
+tick 18 >/dev/null
+expect_eq "S2f: утверждение rev2 восстанавливает поток" "implementing" "$(state_get 18 STATE)"
+P18="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$SID18']['prompts']))")"
+if [ "$P18" -ge 2 ]; then ok "S2f: реализация стартовала только после утверждения"; else bad "S2f: промптов мало: $P18"; fi
+
+begin "S14 oc_session_running: три различимых состояния"
+new_env
+# создаём заведомо активную сессию
+"$OPENCODE_BIN" run --format json "busy marker" >/dev/null 2>&1
+SID14S="$(python3 -c "import json;print(sorted(json.load(open('$FAKE_DATA/sessions.json')))[0])")"
+probe() { bash -c "source '$AGENTS_DIR/lib.sh'; oc_session_running '$1' && echo 0 || echo \$?"; }
+expect_eq "активная сессия -> 0" "0" "$(probe "$SID14S")"
+"$OPENCODE_BIN" api post "/api/session/$SID14S/interrupt" >/dev/null 2>&1
+expect_eq "после interrupt (idle) -> 1" "1" "$(probe "$SID14S")"
+expect_eq "несуществующая сессия тоже -> 1 (успешный ответ, записи нет)" "1" "$(probe ses_absent)"
+export FAKE_ACTIVE_FAIL=1
+expect_eq "ошибка API -> 2 (не 1!)" "2" "$(probe "$SID14S")"
+unset FAKE_ACTIVE_FAIL
+export FAKE_ACTIVE_JUNK=1
+expect_eq "некорректный (не-JSON) ответ -> 2" "2" "$(probe "$SID14S")"
+unset FAKE_ACTIVE_JUNK
+expect_eq "полностью недоступный сервис -> 2" "2" \
+  "$(OPENCODE_BIN="$ENV_ROOT/bin/no-such-opencode" bash -c "source '$AGENTS_DIR/lib.sh'; oc_session_running ses_x && echo 0 || echo \$?")"
+
 echo
 echo "Итог smoke: PASS=$PASS FAIL=$FAIL"
 if [ -n "${ENV_ROOT:-}" ]; then
