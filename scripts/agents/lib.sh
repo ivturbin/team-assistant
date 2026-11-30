@@ -336,25 +336,97 @@ oc_extract_session_id() { # <log>
   grep -oE 'ses_[A-Za-z0-9]+' "$1" 2>/dev/null | head -1 || true
 }
 
-# Безопасная остановка активной работы агента в сессии (используется при аннулировании
-# утверждённой ревизии, блокировках и перепланировании). Изменения в worktree НЕ
-# откатываются: прерывается только исполнение (interrupt на сервере) и клиентский процесс.
+: "${STOP_WAIT:=8}"   # секунд ожидания подтверждения остановки
+
+# Активные исполнения на сервере: /api/session/active -> {"data":{"ses_x":{"type":"running"}}}
+oc_session_running() { # <SID> -> rc0 если сессия исполняется
+  "$OPENCODE_BIN" api get /api/session/active 2>/dev/null | grep -qF "\"$1\""
+}
+
+# Безопасная остановка активной работы агента в сессии. Возвращает 0 ТОЛЬКО если
+# остановка подтверждена: сессия не числится исполняемой И клиентский процесс завершён.
+# Изменения в worktree НЕ трогаются: прерывается только исполнение, откат запрещён.
 stop_active_run() { # <N> <SID>
-  local n="$1" sid="$2" pidf pid
-  if [ -n "$sid" ]; then
-    "$OPENCODE_BIN" api post "/api/session/$sid/interrupt" >/dev/null 2>&1 || true
-  fi
-  pidf="$STATE_DIR/run-issue-$n.pid"
+  local n="$1" sid="$2" pidf="$STATE_DIR/run-issue-$n.pid" pid="" err rc=0 i
   if [ -f "$pidf" ]; then
     pid="$(cat "$pidf" 2>/dev/null || true)"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      sleep 1
-      kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
-      log "Issue #$n: клиентский процесс агента (pid $pid) остановлен"
-    fi
-    rm -f "$pidf"
   fi
+
+  # Нечего останавливать: нет ни сессии, ни живого клиента
+  if [ -z "$sid" ] && { [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; }; then
+    rm -f "$pidf"
+    return 0
+  fi
+
+  # 1) Серверный interrupt — ошибку НЕ игнорируем
+  if [ -n "$sid" ]; then
+    if err="$("$OPENCODE_BIN" api post "/api/session/$sid/interrupt" 2>&1)"; then
+      log "Issue #$n: interrupt сессии $sid выполнен: $(printf '%s' "$err" | head -c 120)"
+    else
+      warn "Issue #$n: interrupt сессии $sid завершился ошибкой: $(printf '%s' "$err" | head -c 200)"
+      rc=1
+    fi
+  fi
+
+  # 2) Завершение клиентского процесса (TERM -> KILL)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  fi
+
+  # 3) Подтверждение: процесс завершён И сессия не исполняется
+  i=0
+  while [ "$i" -lt "$STOP_WAIT" ]; do
+    local alive=0
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1
+    if [ "$alive" = "0" ] && { [ -z "$sid" ] || ! oc_session_running "$sid"; }; then
+      rm -f "$pidf"
+      log "Issue #$n: остановка агента подтверждена (сессия idle, клиент завершён)"
+      return 0
+    fi
+    sleep 1
+    i=$((i+1))
+  done
+  warn "Issue #$n: остановка НЕ подтверждена за ${STOP_WAIT}s (сессия: ${sid:-нет}, клиент pid: ${pid:-нет})"
+  return 1
+}
+
+# --- Технические guard'ы в worktree (pre-commit/pre-push) ---
+# Работают независимо от следования агента промпту: git сам выполняет хуки.
+# Хранятся локально в worktree (core.hooksPath через extensions.worktreeConfig),
+# в коммиты не попадают, на другие worktree не влияют.
+install_plan_guards() { # <N> <worktree> <revision> <repo> -> rc
+  local n="$1" wt="$2" rev="$3" repo="$4" gd hooks
+  [ -n "$wt" ] && [ -d "$wt" ] || { warn "guard: worktree '$wt' недоступен"; return 1; }
+  "$GIT_BIN" -C "$wt" config extensions.worktreeConfig true >/dev/null 2>&1 || return 1
+  gd="$("$GIT_BIN" -C "$wt" rev-parse --git-dir 2>/dev/null)" || return 1
+  case "$gd" in /*) : ;; *) gd="$wt/$gd" ;; esac
+  hooks="$gd/guards"
+  mkdir -p "$hooks" || return 1
+  local tmpl rendered name
+  tmpl="$PROMPTS_DIR/plan-guard.sh"
+  [ -f "$tmpl" ] || { warn "guard: шаблон $tmpl не найден"; return 1; }
+  rendered="$(subst "$(cat "$tmpl")" ISSUE="$n" REVISION="$rev" REPO="$repo" GH="$GH")"
+  for name in pre-commit pre-push; do
+    printf '%s\n' "$rendered" > "$hooks/$name" || return 1
+    chmod +x "$hooks/$name" || return 1
+  done
+  "$GIT_BIN" -C "$wt" config --worktree core.hooksPath "$hooks" >/dev/null 2>&1 || return 1
+  log "Issue #$n: технические guard'ы плана установлены в worktree (pre-commit/pre-push, revision $rev)"
+  return 0
+}
+
+remove_plan_guards() { # <worktree>
+  local wt="$1" gd hooks
+  [ -n "$wt" ] && [ -d "$wt" ] || return 0
+  gd="$("$GIT_BIN" -C "$wt" rev-parse --git-dir 2>/dev/null)" || return 0
+  case "$gd" in /*) : ;; *) gd="$wt/$gd" ;; esac
+  hooks="$gd/guards"
+  rm -f "$hooks/pre-commit" "$hooks/pre-push" 2>/dev/null || true
+  "$GIT_BIN" -C "$wt" config --worktree --unset core.hooksPath >/dev/null 2>&1 || true
 }
 
 # --- Git / worktree (без destructive-команд, чужие ветки не трогаем) ---

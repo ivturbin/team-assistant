@@ -51,10 +51,17 @@ review → changes-requested / ready-to-merge → merge (human) → done`
 Rules:
 - Explicitly passed issue numbers are sufficient intent to start; `agent:ready` is not
   required.
-- Publishing a newer plan revision invalidates the previous `agent:approved` AND
-  stops the in-flight Coder (session interrupt + client process termination). Existing
-  worktree changes are kept; nothing is auto-reverted. The Coder additionally
-  re-verifies the revision before every commit/push.
+- Publishing a newer plan revision invalidates the previous `agent:approved` AND stops
+  the in-flight Coder with confirmation: the orchestrator requires the session to leave
+  the active-execution registry (`GET /api/session/active`) and the client process to be
+  actually dead before it announces the stop and moves to `plan_review`. If confirmation
+  fails, the Issue goes to `agent:blocked` (reason `stop-failed`) with diagnostics —
+  never to `plan_review` with a false "stopped" claim. Nothing is ever auto-reverted.
+- Technical barrier independent of prompt compliance: `pre-commit`/`pre-push` guards are
+  installed into the worktree's git directory (`core.hooksPath` via per-worktree config).
+  They query GitHub live and fail closed: any commit/push is rejected as soon as a newer
+  plan revision exists or the phase labels no longer indicate active implementation —
+  before the next `watch` tick even runs.
 - Launching a new Issue requires a successful `git fetch origin`; on fetch failure the
   launch stops with `agent:blocked` (reason `git-fetch`) instead of silently basing the
   work on a possibly stale `origin/main`.

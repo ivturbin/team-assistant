@@ -67,6 +67,14 @@ def main():
         if parts == ["api", "info"]:
             print('{"version":"fake"}')
             return 0
+        if parts == ["api", "session", "active"]:
+            busy_map = {}
+            force_busy = os.environ.get("FAKE_BUSY", "0") == "1"
+            for sid, s in sessions.items():
+                if force_busy or s.get("busy"):
+                    busy_map[sid] = {"type": "running"}
+            print(json.dumps({"data": busy_map}))
+            return 0
         sid = parts[2] if parts[:2] == ["api", "session"] and len(parts) == 3 else None
         if sid and sid in sessions:
             print(json.dumps({"data": sessions[sid]}))
@@ -94,7 +102,12 @@ def main():
             elif action == "model":
                 sessions[sid]["model"] = payload["model"]
             elif action == "interrupt":
+                if os.environ.get("FAKE_FAIL_INTERRUPT") == "1":
+                    print('{"_tag":"UnknownError","message":"interrupt failed"}',
+                          file=sys.stderr)
+                    sys.exit(1)
                 sessions[sid]["interrupted"] = True
+                sessions[sid]["busy"] = False
                 save("sessions.json", sessions)
                 print('{"interrupted":true}')
                 return 0
@@ -122,6 +135,7 @@ def main():
         if model:
             s["model"] = {"raw": model}
         s["prompts"].append(prompt)
+        s["busy"] = True
         save("sessions.json", sessions)
         print(json.dumps({"type": "text", "sessionID": sid,
                           "part": {"text": "fake ack"}}))

@@ -26,7 +26,9 @@ usage() {
   attach            tmux attach к сессии команды.
   status            Состояние всех отслеживаемых Issues.
   watch             Цикл синхронизации GitHub labels/state -> переходы этапов,
-                    остановка реализации при аннулировании ревизии, продвижение очереди.
+                    ПОДТВЕРЖДАЕМАЯ остановка реализации при аннулировании ревизии
+                    (interrupt + завершение клиента; при неподтверждении —
+                    agent:blocked stop-failed), продвижение очереди.
   replan N          Вернуть Issue на повторное планирование (новая ревизия плана).
   retry N           Повторить blocked/failed поток после устранения причины.
   doctor            Проверить окружение и целостность без изменений.
@@ -200,6 +202,12 @@ start_coder() { # <N> — переключение сессии на роль Co
     oc_set_model "$SESSION_ID" "$CODER_MODEL"
     CURRENT_MODEL="$CODER_MODEL"
   fi
+  # Технический барьер: git guard в worktree отклоняет commit/push по устаревшему плану
+  # независимо от следования промпту. Fail-closed: без guard реализация не стартует.
+  if ! install_plan_guards "$n" "$WORKTREE" "$APPROVED_REVISION" "$GH_REPO"; then
+    block_issue "$n" "guard-failed" "Не удалось установить плановые guard'ы (pre-commit/pre-push) в worktree $WORKTREE — реализация не начата, чтобы не допустить незащищённый commit/push по устаревшему плану. Исправьте доступность git-директории и выполните retry."
+    return 0
+  fi
   prompt="$(subst "$(prompt_template coder.md)" \
     ISSUE="$n" REPO="$GH_REPO" REVISION="$APPROVED_REVISION" \
     PLAN_COMMENT_ID="$PLAN_COMMENT_ID" WORKTREE="$WORKTREE" BRANCH="$BRANCH")"
@@ -213,13 +221,21 @@ coder_fix_prompt() { # <N>
   local prompt
   prompt="$(subst "$(prompt_template review-fix.md)" \
     ISSUE="$n" REPO="$GH_REPO" REVISION="$APPROVED_REVISION" PLAN_COMMENT_ID="$PLAN_COMMENT_ID")"
+  # Fail-closed: без установленного guard не запускаем исправления
+  if ! install_plan_guards "$n" "$WORKTREE" "$APPROVED_REVISION" "$GH_REPO"; then
+    block_issue "$n" "guard-failed" "Не удалось установить плановые guard'ы перед исправлениями review — работа не начата. Выполните retry после проверки worktree."
+    return 1
+  fi
   oc_send_prompt "$n" "$SESSION_ID" "$WORKTREE" "$prompt"
   tmux_open_issue_window "$n" "$SESSION_ID" "$WORKTREE" issue-coder
 }
 
 block_issue() { # <N> <reason> <text>
   local n="$1" reason="$2" text="$3"
-  stop_active_run "$n" "$SESSION_ID"
+  if ! stop_active_run "$n" "$SESSION_ID"; then
+    text="$text ВНИМАНИЕ: остановка активного агента НЕ подтверждена (сессия/клиент могут быть живы); плановые guard'ы оставлены — git отклонит commit/push. Проверьте 'opencode api get /api/session/active' и tmux-окно. Изменения не откатывать."
+    reason="$reason;stop-unconfirmed"
+  fi
   PREV_STATE="$STATE"
   state_set_stage blocked
   BLOCK_REASON="$reason"
@@ -294,8 +310,8 @@ watch_tick() { # <N> — один шаг конечного автомата
         remove_label "$n" agent:review
         add_label "$n" agent:implementing
         state_set_stage implementing
-        coder_fix_prompt "$n"
         state_save "$n"
+        coder_fix_prompt "$n" || log "Issue #$n: запуск исправлений остановлен (см. блокировку)"
         log "Issue #$n: исправления review запущены в рамках утверждённой ревизии"
       elif has_label "$n" agent:ready-to-merge; then
         remove_label "$n" agent:review
@@ -351,20 +367,35 @@ detect_plan() { # <N> — обновить PLAN_REVISION/PLAN_COMMENT_ID; анн
     if [ "$changed" = "1" ]; then
       remove_label "$n" agent:approved
       APPROVED_REVISION=""
-      if [ "$STATE" = "implementing" ] || [ "$STATE" = "pr_ready" ] || [ "$STATE" = "review" ]; then
-        PREV_STATE="$STATE"
-      fi
-      # Критично: если реализация по устаревшей ревизии ещё исполняется — остановить
-      # (interrupt сессии + завершение клиента). Незакоммиченные изменения сохраняются,
-      # автоматического отката нет.
+      # Плановые guard'ы СОХРАНЯются: при подтверждённой остановке они бесполезны, но
+      # безопасны (фаза implementing снята -> fail-closed), а при неподтверждённой —
+      # единственный барьер против «зомби»-коммитов. При старте новой реализации
+      # start_coder перезапишет их для актуальной ревизии.
       if [ "$old_state" = "implementing" ] || [ "$old_state" = "review" ]; then
-        stop_active_run "$n" "$SESSION_ID"
-        comment_issue "$n" "Реализация revision $old_rev остановлена оркестратором: опубликована новая revision $rev и утверждение аннулировано. Незакоммиченные изменения в worktree сохранены, продолжение работы по старому плану запрещено. Требуется утверждение актуальной ревизии."
+        if stop_active_run "$n" "$SESSION_ID"; then
+          add_label "$n" agent:plan-review
+          state_set_stage plan_review
+          state_save "$n"
+          comment_issue "$n" "Реализация revision $old_rev остановлена (остановка ПОДТВЕРЖДЕНА: сессия idle, клиент завершён). Опубликована revision $rev, прежнее утверждение аннулировано. Незакоммиченные изменения в worktree сохранены. Требуется утверждение актуальной ревизии."
+          log "Issue #$n: опубликована revision $rev — утверждение аннулировано, остановка подтверждена, требуется повторное согласование"
+        else
+          # Остановка не подтверждена — безопасное блокирующее состояние, НЕ plan_review,
+          # без заявления об успешной остановке.
+          PREV_STATE="$old_state"
+          state_set_stage blocked
+          BLOCK_REASON="stop-failed"
+          remove_label "$n" agent:implementing
+          add_label "$n" agent:blocked || true
+          state_save "$n"
+          comment_issue "$n" "ВНИМАНИЕ: опубликована revision $rev, утверждение revision $old_rev аннулировано, но оркестратор НЕ смог подтвердить остановку агента (сессия или клиентский процесс всё ещё активны). Реализация по старому плану недопустима: git guard в worktree отклоняет commit/push, метка agent:implementing снята. Требуется ручная проверка: tmux-окно Issue, 'opencode api get /api/session/active', процессы run. Изменения в worktree не откатывать."
+          log "Issue #$n: revision $rev — остановка НЕ подтверждена, Issue переведена в blocked (stop-failed)"
+        fi
+        return 0
       fi
       add_label "$n" agent:plan-review
       state_set_stage plan_review
       state_save "$n"
-      log "Issue #$n: опубликована revision $rev — прежнее утверждение аннулировано, реализация остановлена, требуется повторное согласование"
+      log "Issue #$n: опубликована revision $rev — прежнее утверждение аннулировано, требуется повторное согласование"
     fi
   fi
   return 0
@@ -386,6 +417,8 @@ handle_implementing() { # <N>
   pr="$(pr_url_for_head "$BRANCH")"
   if [ -n "$pr" ]; then
     PR_URL="$pr"
+    # Guard НЕ снимаем: без agent:implementing он fail-closed отклоняет любые
+    # коммиты «зомби», а при changes-requested снова разрешит работу той же ревизии.
     remove_label "$n" agent:implementing
     remove_label "$n" agent:approved
     add_label "$n" agent:pr-ready
@@ -412,6 +445,7 @@ handle_implementing() { # <N>
 
 finalize_done() { # <N>
   local n="$1" label
+  remove_plan_guards "$WORKTREE" || true
   for label in "${ACTIVE_LABELS[@]}"; do
     remove_label "$n" "$label"
   done
@@ -494,7 +528,7 @@ cmd_replan_impl() {
     *) die "replan невозможен из состояния '$STATE'" ;;
   esac
   [ -n "$SESSION_ID" ] && oc_session_alive "$SESSION_ID" || die "сессия Issue #$n недоступна"
-  stop_active_run "$n" "$SESSION_ID"
+  stop_active_run "$n" "$SESSION_ID" || die "Issue #$n: не удалось подтвердить остановку агента — replan остановлен (безопасно); разберитесь с активной сессией/процессом и повторите"
   remove_label "$n" agent:approved
   APPROVED_REVISION=""
   remove_label "$n" agent:implementing
@@ -526,6 +560,7 @@ cmd_retry_impl() {
   # Сбой на этапе запуска (нет предыдущего этапа): полный повторный запуск с нуля,
   # включая строгий git fetch.
   if [ -z "$PREV_STATE" ]; then
+    stop_active_run "$n" "$SESSION_ID" || die "Issue #$n: старый агент не остановлен — повторный запуск отменён (безопасно)"
     remove_label "$n" agent:blocked
     cmd_up_impl "$n"
     return 0

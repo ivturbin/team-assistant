@@ -33,7 +33,14 @@ expect_eq() { # <desc> <expected> <actual>
 }
 
 new_env() { # -> экспортирует изолированное окружение сценария
+  # убираем окружение предыдущего сценария
+  if [ -n "${ENV_ROOT:-}" ] && [ -d "${ENV_ROOT:-}" ]; then
+    git -C "$ENV_ROOT/repo" worktree list --porcelain 2>/dev/null | grep '^worktree ' | \
+      while read -r _ w; do [ -d "$w" ] && git -C "$ENV_ROOT/repo" worktree remove --force "$w" 2>/dev/null; done
+    rm -rf "$ENV_ROOT"
+  fi
   ENV_ROOT="$(mktemp -d /tmp/opencode/orch-smoke.XXXXXX)"
+  export ENV_ROOT
   export FAKE_DATA="$ENV_ROOT/data"
   mkdir -p "$FAKE_DATA" "$ENV_ROOT/bin"
   cp "$TESTS_DIR"/fakes/gh "$TESTS_DIR"/fakes/opencode "$TESTS_DIR"/fakes/tmux "$ENV_ROOT/bin/"
@@ -256,9 +263,17 @@ if kill -0 "$FAKE_AGENT_PID" 2>/dev/null; then
 else ok "активная реализация остановлена (процесс агента завершён)"; fi
 if [ -f "$STATE_DIR/run-issue-14.pid" ]; then bad "pid-файл не удалён"; else ok "pid-файл очищен"; fi
 if grep -qF "api post /api/session/$SID14/interrupt" "$FAKE_DATA/opencode-calls.log"; then
-  ok "выполнен interrupt сессии (серверная остановка, worktree не трогается)"
+  ok "выполнен interrupt сессии"
 else bad "interrupt сессии не вызывался"; fi
-if gh_calls | grep -qF -- "issue comment 14"; then ok "оркестратор известил Issue об остановке"; else bad "нет комментария об остановке"; fi
+if python3 -c "
+import json,sys
+d=json.load(open('$FAKE_DATA/issues.json'))
+ok=any('остановлена (остановка ПОДТВЕРЖДЕНА' in c['body'] for c in d['14']['comments'])
+sys.exit(0 if ok else 1)"; then ok "комментарий об остановке — с явным подтверждением"; else bad "нет подтверждённой формулировки об остановке"; fi
+if [ "$(python3 -c "import json;print(json.load(open('$FAKE_DATA/sessions.json'))['$SID14'].get('busy', False))")" = "False" ]; then
+  ok "fake-сессия перешла в idle после interrupt"
+else bad "сессия осталась busy после interrupt (подтверждение не должно было пройти)"; fi
+if gh_calls | grep -qF -- "issue edit 14 --remove-label agent:approved"; then :; fi
 PROMPTS_AFTER="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$SID14']['prompts']))")"
 expect_eq "новые промпты Coder не отправлялись" "$PROMPTS_BEFORE" "$PROMPTS_AFTER"
 tick 14 >/dev/null
@@ -269,6 +284,120 @@ human_label 14 agent:approved
 tick 14 >/dev/null
 expect_eq "утверждение rev2 работает" "implementing" "$(state_get 14 STATE)"
 expect_eq "APPROVED_REVISION=2" "2" "$(state_get 14 APPROVED_REVISION)"
+
+# ============ S2b/S2c/S2d: остановка НЕ подтверждена -> безопасная блокировка ============
+begin "S2b ошибка API interrupt: blocked/stop-failed, не plan_review, без ложных заявлений"
+export STOP_WAIT=2
+human_stop_setup() { # общая подготовка: issue до состояния implementing с живым процессом-агентом
+  local num="$1"
+  seed_issue "$num" "Cart API $num" "text"
+  orch up "$num" >/dev/null 2>&1
+  add_comment "$num" 2101 "<!-- agent-plan issue=$num revision=1 -->
+План v1."
+  tick "$num" >/dev/null
+  human_label "$num" agent:approved
+  tick "$num" >/dev/null
+  expect_eq "S2: $num implementing" "implementing" "$(state_get $num STATE)"
+  sleep 60 &
+  export STOP_SIM_PID=$!
+  printf '%s' "$STOP_SIM_PID" > "$STATE_DIR/run-issue-$num.pid"
+}
+stop_unconfirmed_asserts() { # <num> <sid> [gh_calls_baseline]
+  local bl="${3:-0}"
+  new_calls() { tail -n +$((bl+1)) "$FAKE_DATA/gh-calls.log" 2>/dev/null; }
+  expect_eq "blocked (не plan_review)" "blocked" "$(state_get "$1" STATE)"
+  case "$(state_get "$1" BLOCK_REASON)" in
+    *stop-failed*) ok "BLOCK_REASON содержит stop-failed" ;;
+    *) bad "BLOCK_REASON=$(state_get "$1" BLOCK_REASON)" ;;
+  esac
+  if python3 -c "
+import json,sys
+d=json.load(open('$FAKE_DATA/issues.json'))
+ok=any('НЕ смог подтвердить остановку' in c['body'] for c in d['$1']['comments'])
+sys.exit(0 if ok else 1)"; then ok "диагностика в Issue: остановка не подтверждена"; else bad "нет диагностического комментария"; fi
+  if python3 -c "
+import json,sys
+d=json.load(open('$FAKE_DATA/issues.json'))
+bad=any('остановка ПОДТВЕРЖДЕНА' in c['body'] for c in d['$1']['comments'])
+sys.exit(1 if bad else 0)"; then ok "ложное сообщение об успешной остановке отсутствует"; else bad "оркестратор заявил об успешной остановке вопреки фактам"; fi
+  if new_calls | grep -qF -- "issue edit $1 --add-label agent:plan-review"; then
+    bad "перевод в plan_review при неподтверждённой остановке"
+  else ok "в plan_review не переводил (после аннулирования)"; fi
+  if new_calls | grep -qF -- "issue edit $1 --add-label agent:blocked"; then ok "выставлен agent:blocked"; else bad "agent:blocked не выставлен"; fi
+  if new_calls | grep -qF -- "issue edit $1 --remove-label agent:implementing"; then ok "agent:implementing снят"; else bad "agent:implementing не снят"; fi
+  # следующая реализация не запускается, пока блок не снят
+  PROMPTS_X="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$2']['prompts']))")"
+  tick "$1" >/dev/null
+  PROMPTS_X2="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$2']['prompts']))")"
+  expect_eq "реализация не продолжается после сбоя остановки" "$PROMPTS_X" "$PROMPTS_X2"
+}
+new_env
+seed_issue 14 "Cart API" "text"
+orch up 14 >/dev/null 2>&1
+SID14="$(state_get 14 SESSION_ID)"
+add_comment 14 2101 "<!-- agent-plan issue=14 revision=1 -->
+План v1."
+tick 14 >/dev/null
+human_label 14 agent:approved
+tick 14 >/dev/null
+sleep 60 &
+LPID14=$!
+printf '%s' "$LPID14" > "$STATE_DIR/run-issue-14.pid"
+GH_BASELINE="$(wc -l < "$FAKE_DATA/gh-calls.log")"
+add_comment 14 2102 "<!-- agent-plan issue=14 revision=2 -->
+План v2."
+export FAKE_FAIL_INTERRUPT=1
+tick 14 >/dev/null
+unset FAKE_FAIL_INTERRUPT
+stop_unconfirmed_asserts 14 "$SID14" "$GH_BASELINE"
+kill "$LPID14" 2>/dev/null
+
+begin "S2c сессия не перешла в idle: остановка не подтверждена"
+new_env
+human_stop_setup 15
+SID15="$(state_get 15 SESSION_ID)"
+add_comment 15 2301 "<!-- agent-plan issue=15 revision=2 -->
+План v2 для 15."
+export FAKE_BUSY=1
+tick 15 >/dev/null
+unset FAKE_BUSY
+expect_eq "blocked из-за незавершённой остановки" "blocked" "$(state_get 15 STATE)"
+case "$(state_get 15 BLOCK_REASON)" in *stop-failed*) ok "stop-failed зафиксирован" ;; *) bad "нет stop-failed: $(state_get 15 BLOCK_REASON)" ;; esac
+kill "$STOP_SIM_PID" 2>/dev/null
+if grep -qF "api post /api/session/$SID15/interrupt" "$FAKE_DATA/opencode-calls.log"; then ok "interrupt реально вызван (но idle не достигнут)"; else bad "interrupt не вызывался"; fi
+
+begin "S2d клиентский процесс не завершился: остановка не подтверждена"
+new_env
+human_stop_setup 16
+kill "$STOP_SIM_PID" 2>/dev/null
+# зомби-процесс: kill -0 проходит, TERM/KILL не завершают состояние процесса
+python3 - > "$ENV_ROOT/zpid" <<'PY' &
+import os, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+print(pid, flush=True)
+time.sleep(600)
+PY
+ZOMBIE_PARENT=$!
+ZOMBIE_WAIT=0
+until [ -s "$ENV_ROOT/zpid" ] || [ "$ZOMBIE_WAIT" -ge 5 ]; do sleep 0.5; ZOMBIE_WAIT=$((ZOMBIE_WAIT+1)); done
+ZOMBIE_PID="$(cat "$ENV_ROOT/zpid")"
+printf '%s' "$ZOMBIE_PID" > "$STATE_DIR/run-issue-16.pid"
+GH16_BASE="$(wc -l < "$FAKE_DATA/gh-calls.log")"
+add_comment 16 2401 "<!-- agent-plan issue=16 revision=2 -->
+План v2 для 16."
+tick 16 >/dev/null
+expect_eq "blocked (клиент жив)" "blocked" "$(state_get 16 STATE)"
+case "$(state_get 16 BLOCK_REASON)" in *stop-failed*) ok "stop-failed зафиксирован" ;; *) bad "нет stop-failed: $(state_get 16 BLOCK_REASON)" ;; esac
+if [ -f "$STATE_DIR/run-issue-16.pid" ]; then ok "pid-файл сохранён для диагностики"; else bad "pid-файл удалён при неподтверждённой остановке"; fi
+if python3 -c "
+import json,sys
+d=json.load(open('$FAKE_DATA/issues.json'))
+sys.exit(0 if any('НЕ смог подтвердить остановку' in c['body'] for c in d['16']['comments']) else 1)"; then ok "диагностика в Issue (S2d)"; else bad "нет комментария в S2d"; fi
+if tail -n +$((GH16_BASE+1)) "$FAKE_DATA/gh-calls.log" | grep -qF -- "issue edit 16 --add-label agent:plan-review"; then bad "S2d: ушёл в plan_review без подтверждения"; else ok "S2d: не переводил в plan_review (после аннулирования)"; fi
+# cleanup: убиваем родителя — зомби репатуится init'ом и исчезает
+kill "$ZOMBIE_PARENT" 2>/dev/null || true
 
 # ============ S3: запреты ============
 begin "S3 gh_safe, human-labels и статические guards Coder"
@@ -430,6 +559,61 @@ export GIT_BIN=git
 orch retry 51 >/dev/null 2>&1 || true
 expect_eq "retry: повторный запуск с нуля" "planning" "$(state_get 51 STATE)"
 
+# ============ S12: технический барьер (git guard) против гонки с watch ============
+begin "S12 плановые guard'ы блокируют commit/push по устаревшему плану независимо от watch и промпта"
+new_env
+seed_issue 14 "Cart API" "text"
+orch up 14 >/dev/null 2>&1
+add_comment 14 2101 "<!-- agent-plan issue=14 revision=1 -->
+План v1."
+tick 14 >/dev/null
+human_label 14 agent:approved
+tick 14 >/dev/null
+expect_eq "implementing (guard установлены)" "implementing" "$(state_get 14 STATE)"
+WT14="$(state_get 14 WORKTREE)"
+GD="$(git -C "$WT14" rev-parse --git-dir)"; case "$GD" in /*) : ;; *) GD="$WT14/$GD" ;; esac
+if [ -x "$GD/guards/pre-commit" ] && [ -x "$GD/guards/pre-push" ]; then
+  ok "pre-commit и pre-push установлены локально для worktree"
+else bad "guard-файлы не установлены"; fi
+if [ "$(git -C "$WT14" config --worktree core.hooksPath)" = "$GD/guards" ]; then
+  ok "core.hooksPath настроен на guards worktree"
+else bad "core.hooksPath не настроен"; fi
+# другие worktree того же репозитория не затронуты
+GD_MAIN="$(git -C "$REPO_ROOT" rev-parse --git-path hooks)"
+if [ "$GD_MAIN" != "$GD/guards" ]; then ok "хуки основного checkout не перехвачены"; else bad "hooksPath влияет на весь репозиторий"; fi
+# 1) валидная фаза: commit разрешён
+if bash "$GD/guards/pre-commit" >/dev/null 2>&1; then ok "valid phase: pre-commit разрешает"; else bad "pre-commit блокирует валидный этап"; fi
+# 2) ГОНКА: опубликована rev2, watch ЕЩЁ НЕ выполнялся — guard обязан отказать уже сейчас
+add_comment 14 2102 "<!-- agent-plan issue=14 revision=2 -->
+План v2."
+if bash "$GD/guards/pre-commit" >/dev/null 2>&1; then bad "race: pre-commit пропустил commit по устаревшему плану"; else ok "race: pre-commit отклоняет commit до срабатывания watch"; fi
+if bash "$GD/guards/pre-push" >/dev/null 2>&1; then bad "race: pre-push пропустил push по устаревшему плану"; else ok "race: pre-push отклоняет push до срабатывания watch"; fi
+# 3) после шага watch (labels переведены) guard остаётся отказывающим
+tick 14 >/dev/null
+expect_eq "watch подтвердил остановку -> plan_review" "plan_review" "$(state_get 14 STATE)"
+if bash "$GD/guards/pre-commit" >/dev/null 2>&1; then bad "guard не отказывает после аннулирования"; else ok "после аннулирования guard продолжает отказывать"; fi
+# 4) ре-утверждение rev2: start_coder переустанавливает guard на новую ревизию — разрешено
+human_label 14 agent:approved
+tick 14 >/dev/null
+expect_eq "implementing rev2" "implementing" "$(state_get 14 STATE)"
+if bash "$GD/guards/pre-commit" >/dev/null 2>&1; then ok "новая ревизия: pre-commit снова разрешает"; else bad "guard не переинсталлирован под rev2"; fi
+# 5) fail-closed: GitHub недоступен -> guard отказывает
+FAKE_GH_FAIL=1 bash "$GD/guards/pre-commit" >/dev/null 2>&1 && bad "guard пропустил при недоступном GitHub" || ok "fail-closed: при недоступном GitHub commit отказывается"
+FAKE_GH_FAIL=1 bash "$GD/guards/pre-push" >/dev/null 2>&1 && bad "pre-push пропустил при недоступном GitHub" || ok "fail-closed и для push"
+# 6) работа не откатывается: изменения в worktree остаются нетронутыми при остановке
+echo change-to-keep > "$WT14/local-change.txt"
+add_comment 14 2103 "<!-- agent-plan issue=14 revision=3 -->
+План v3."
+tick 14 >/dev/null
+if [ -f "$WT14/local-change.txt" ] && [ "$(cat "$WT14/local-change.txt")" = "change-to-keep" ]; then
+  ok "изменения в worktree сохранены после аннулирования (без отката)"
+else bad "изменения в worktree тронуты"; fi
+
 echo
 echo "Итог smoke: PASS=$PASS FAIL=$FAIL"
+if [ -n "${ENV_ROOT:-}" ]; then
+  git -C "$ENV_ROOT/repo" worktree list --porcelain 2>/dev/null | grep '^worktree ' | \
+    while read -r _ w; do [ -d "$w" ] && git -C "$ENV_ROOT/repo" worktree remove --force "$w" 2>/dev/null; done
+  rm -rf "$ENV_ROOT"
+fi
 [ "$FAIL" -eq 0 ]

@@ -40,6 +40,9 @@ def arg_val(args, flag, default=None):
 def main():
     os.makedirs(DATA, exist_ok=True)
     log_call()
+    if os.environ.get("FAKE_GH_FAIL") == "1":
+        print("fake gh: injected failure (FAKE_GH_FAIL)", file=sys.stderr)
+        sys.exit(1)
     args = sys.argv[1:]
     if args and args[0] == "--repo":
         args = args[2:]
