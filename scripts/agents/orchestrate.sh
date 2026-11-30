@@ -221,8 +221,9 @@ coder_fix_prompt() { # <N>
   local prompt
   prompt="$(subst "$(prompt_template review-fix.md)" \
     ISSUE="$n" REPO="$GH_REPO" REVISION="$APPROVED_REVISION" PLAN_COMMENT_ID="$PLAN_COMMENT_ID")"
-  # Fail-closed: без установленного guard не запускаем исправления
-  if ! install_plan_guards "$n" "$WORKTREE" "$APPROVED_REVISION" "$GH_REPO"; then
+  # Fail-closed: без guard не запускаем; режим fix — approval штатно снят при создании PR,
+  # авторизуют этап метки оркестратора + совпадение ревизии (см. plan-guard.sh).
+  if ! install_plan_guards "$n" "$WORKTREE" "$APPROVED_REVISION" "$GH_REPO" fix; then
     block_issue "$n" "guard-failed" "Не удалось установить плановые guard'ы перед исправлениями review — работа не начата. Выполните retry после проверки worktree."
     return 1
   fi
@@ -563,6 +564,19 @@ cmd_retry_impl() {
     stop_active_run "$n" "$SESSION_ID" || die "Issue #$n: старый агент не остановлен — повторный запуск отменён (безопасно)"
     remove_label "$n" agent:blocked
     cmd_up_impl "$n"
+    return 0
+  fi
+  # stop-failed — следствие аннулирования ревизии: сначала подтверждаем остановку,
+  # затем завершаем прерванный переход в plan_review (а не перезапускаем реализацию).
+  if [ "$BLOCK_REASON" = "stop-failed" ]; then
+    stop_active_run "$n" "$SESSION_ID" || die "Issue #$n: остановка по-прежнему не подтверждена; retry повторите после ручной проверки (GET /api/session/active)"
+    APPROVED_REVISION=""
+    remove_label "$n" agent:implementing
+    remove_label "$n" agent:blocked
+    add_label "$n" agent:plan-review
+    state_set_stage plan_review
+    state_save "$n"
+    log "Issue #$n: остановка подтверждена — возобновлён прерванный переход в plan_review"
     return 0
   fi
   local deps; deps="$(blocking_deps "$n")"

@@ -54,14 +54,25 @@ Rules:
 - Publishing a newer plan revision invalidates the previous `agent:approved` AND stops
   the in-flight Coder with confirmation: the orchestrator requires the session to leave
   the active-execution registry (`GET /api/session/active`) and the client process to be
-  actually dead before it announces the stop and moves to `plan_review`. If confirmation
-  fails, the Issue goes to `agent:blocked` (reason `stop-failed`) with diagnostics —
-  never to `plan_review` with a false "stopped" claim. Nothing is ever auto-reverted.
+  actually dead before it announces the stop and moves to `plan_review`. An `interrupt`
+  API error always means "not confirmed" (fail-safe), even if indirect evidence looks
+  clean. If confirmation fails, the Issue goes to `agent:blocked` (reason `stop-failed`)
+  with diagnostics — never to `plan_review` with a false "stopped" claim. `retry`
+  re-confirms the stop and completes the interrupted transition to `plan_review`; it
+  never blindly restarts the implementation. Nothing is ever auto-reverted.
 - Technical barrier independent of prompt compliance: `pre-commit`/`pre-push` guards are
   installed into the worktree's git directory (`core.hooksPath` via per-worktree config).
-  They query GitHub live and fail closed: any commit/push is rejected as soon as a newer
-  plan revision exists or the phase labels no longer indicate active implementation —
-  before the next `watch` tick even runs.
+  The guard queries GitHub live on every git operation and fails closed:
+  * `approve` mode (initial implementation): requires a live `agent:approved` — removing
+    the label blocks commit/push immediately even while `agent:implementing` remains;
+  * `fix` mode (review-fix loop, where the approval was consumed at PR creation):
+    authorization is the orchestrator's phase labels;
+  * both modes: block when the maximum plan revision differs from the guard's revision
+    (approval-to-revision binding), when `agent:plan-review` or `agent:blocked` is present,
+    when `agent:implementing` is gone, or when GitHub is unreachable.
+  Known limitation: the check and the git operation are not atomic (TOCTOU window of
+  milliseconds; a revocation landing inside it is observed by the next guard run/watch,
+  and nothing auto-merges) — deliberate, see PR #15 residual risks.
 - Launching a new Issue requires a successful `git fetch origin`; on fetch failure the
   launch stops with `agent:blocked` (reason `git-fetch`) instead of silently basing the
   work on a possibly stale `origin/main`.

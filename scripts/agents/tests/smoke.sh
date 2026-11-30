@@ -115,6 +115,17 @@ json.dump(d, open(f, "w"), ensure_ascii=False)
 EOF
 }
 
+human_unlabel() { # <N> <label> — снятие label человеком/внешним процессом (мимо оркестратора)
+  python3 - "$FAKE_DATA" "$1" "$2" <<'EOF'
+import json, sys
+p, n, label = sys.argv[1:4]
+f = p + "/issues.json"
+d = json.load(open(f))
+d[n]["labels"] = [l for l in d[n]["labels"] if l != label]
+json.dump(d, open(f, "w"), ensure_ascii=False)
+EOF
+}
+
 close_issue() { # <N>
   python3 - "$FAKE_DATA" "$1" <<'EOF'
 import json, sys
@@ -399,6 +410,43 @@ if tail -n +$((GH16_BASE+1)) "$FAKE_DATA/gh-calls.log" | grep -qF -- "issue edit
 # cleanup: убиваем родителя — зомби репатуится init'ом и исчезает
 kill "$ZOMBIE_PARENT" 2>/dev/null || true
 
+begin "S2e interrupt вернул ошибку, но клиент уже завершён и сессия не активна: остановка всё равно НЕ подтверждается"
+new_env
+export STOP_WAIT=2
+human_stop_setup 17
+SID17="$(state_get 17 SESSION_ID)"
+kill "$STOP_SIM_PID" 2>/dev/null
+wait "$STOP_SIM_PID" 2>/dev/null
+rm -f "$STATE_DIR/run-issue-17.pid"          # клиент уже завершён
+python3 - "$FAKE_DATA" "$SID17" <<'EOF'      # сессия не числится активной (busy=False)
+import json, sys
+p, sid = sys.argv[1:3]
+f = p + "/sessions.json"
+d = json.load(open(f))
+d[sid]["busy"] = False
+json.dump(d, open(f, "w"))
+EOF
+add_comment 17 2501 "<!-- agent-plan issue=17 revision=2 -->
+План v2 для 17."
+export FAKE_FAIL_INTERRUPT=1
+tick 17 >/dev/null
+unset FAKE_FAIL_INTERRUPT
+expect_eq "S2e: blocked, а не plan_review" "blocked" "$(state_get 17 STATE)"
+case "$(state_get 17 BLOCK_REASON)" in
+  *stop-failed*) ok "S2e: ошибка API не молча проигнорирована (stop-failed)" ;;
+  *) bad "S2e: BLOCK_REASON=$(state_get 17 BLOCK_REASON)" ;;
+esac
+if python3 -c "
+import json,sys
+d=json.load(open('$FAKE_DATA/issues.json'))
+sys.exit(1 if any('остановка ПОДТВЕРЖДЕНА' in c['body'] for c in d['17']['comments']) else 0)"; then ok "S2e: ложного заявления об остановке нет"; else bad "S2e: заявлено об успешной остановке при ошибке API"; fi
+  # контроль: retry подтверждает остановку и завершает прерванный переход в plan_review
+  orch retry 17 >/dev/null 2>&1 || true
+  expect_eq "S2e: retry -> plan_review (не слепой restart реализации)" "plan_review" "$(state_get 17 STATE)"
+  human_label 17 agent:approved
+  tick 17 >/dev/null
+  expect_eq "S2e: утверждение rev2 восстанавливает поток" "implementing" "$(state_get 17 STATE)"
+
 # ============ S3: запреты ============
 begin "S3 gh_safe, human-labels и статические guards Coder"
 if bash -c "source '$AGENTS_DIR/lib.sh'; add_label 13 agent:approved" >/dev/null 2>&1; then
@@ -608,6 +656,60 @@ tick 14 >/dev/null
 if [ -f "$WT14/local-change.txt" ] && [ "$(cat "$WT14/local-change.txt")" = "change-to-keep" ]; then
   ok "изменения в worktree сохранены после аннулирования (без отката)"
 else bad "изменения в worktree тронуты"; fi
+
+# ============ S13: привязка guard'а к живому approval ============
+begin "S13 снятие agent:approved блокирует commit/push (даже с agent:implementing), повторное утверждение разрешает; fix-режим — свои правила"
+new_env
+seed_issue 14 "Cart API" "text"
+orch up 14 >/dev/null 2>&1
+add_comment 14 2101 "<!-- agent-plan issue=14 revision=1 -->
+План v1."
+tick 14 >/dev/null
+human_label 14 agent:approved
+tick 14 >/dev/null
+expect_eq "implementing (approve-guard)" "implementing" "$(state_get 14 STATE)"
+WT14="$(state_get 14 WORKTREE)"
+GD14="$(git -C "$WT14" rev-parse --git-dir)"; case "$GD14" in /*) : ;; *) GD14="$WT14/$GD14" ;; esac
+PC="$GD14/guards/pre-commit"; PP="$GD14/guards/pre-push"
+# базовое состояние: approved+implementing, rev актуальна -> разрешено
+if bash "$PC" >/dev/null 2>&1; then ok "approve-режим: живой approval — commit разрешён"; else bad "запретил при живом approval"; fi
+# снятие approval БЕЗ новой ревизии (реакция человека), implementing остаётся
+human_unlabel 14 agent:approved
+if "$GH" --repo "$GH_REPO" issue view 14 --json labels --jq '.labels[].name' | grep -Fxq "agent:implementing"; then
+  ok "предпосылка: agent:implementing всё ещё выставлен"
+else bad "предпосылка нарушена: implementing уже снят"; fi
+if bash "$PC" >/dev/null 2>&1; then bad "approved снят, но commit разрешён"; else ok "approval снят -> commit блокируется немедленно (implementing ещё остался)"; fi
+if bash "$PP" >/dev/null 2>&1; then bad "approved снят, но push разрешён"; else ok "approval снят -> push блокируется"; fi
+# повторное утверждение той же ревизии -> снова разрешено
+human_label 14 agent:approved
+if bash "$PC" >/dev/null 2>&1; then ok "повторный approval — commit снова разрешён"; else bad "не пустил после повторного approval"; fi
+# kill-switch agent:blocked
+human_label 14 agent:blocked
+if bash "$PC" >/dev/null 2>&1; then bad "agent:blocked не остановил commit"; else ok "agent:blocked — немедленный kill-switch"; fi
+human_unlabel 14 agent:blocked
+if bash "$PC" >/dev/null 2>&1; then ok "снятие blocked вернуло разрешение"; else bad "остался блок после снятия blocked"; fi
+# перевод в plan-review (человек/внешний процесс) без смены ревизии
+human_label 14 agent:plan-review
+if bash "$PC" >/dev/null 2>&1; then bad "plan-review не остановил commit"; else ok "agent:plan-review — блокировка"; fi
+human_unlabel 14 agent:plan-review
+# fix-режим: штатный цикл правок (approved снят оркестратором при pr_ready)
+add_pr x "feature/issue-14-cart-api" "https://fake/pr/14"
+tick 14 >/dev/null
+expect_eq "pr_ready" "pr_ready" "$(state_get 14 STATE)"
+human_label 14 agent:review
+human_label 14 agent:changes-requested
+tick 14 >/dev/null   # pr_ready -> review
+tick 14 >/dev/null   # review -> implementing (fix)
+expect_eq "changes-requested -> implementing (fix)" "implementing" "$(state_get 14 STATE)"
+if grep -q 'MODE="fix"' "$PC"; then ok "guard переустановлен в режиме fix"; else bad "режим fix не применён"; fi
+if bash "$PC" >/dev/null 2>&1; then ok "fix-режим: правки review без approval разрешены"; else bad "fix-режим заблокировал легальные правки"; fi
+# в fix-режиме публикация новой ревизии всё равно блокирует
+add_comment 14 2102 "<!-- agent-plan issue=14 revision=2 -->
+План v2."
+if bash "$PC" >/dev/null 2>&1; then bad "fix-режим пропустил commit по устаревшей ревизии"; else ok "fix-режим: новая ревизия блокирует мгновенно"; fi
+if bash "$PP" >/dev/null 2>&1; then bad "fix-режим пропустил push по устаревшей ревизии"; else ok "fix-режим: push тоже блокируется"; fi
+# TOCTOU-документация: guard проверяет GitHub в момент запуска хука (не атомарно с коммитом)
+if grep -q "TOCTOU" "$REPO_SRC/scripts/agents/prompts/plan-guard.sh"; then ok "TOCTOU-окно задокументировано в guard"; else bad "нет документации TOCTOU"; fi
 
 echo
 echo "Итог smoke: PASS=$PASS FAIL=$FAIL"

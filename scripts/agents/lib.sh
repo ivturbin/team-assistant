@@ -343,11 +343,18 @@ oc_session_running() { # <SID> -> rc0 если сессия исполняетс
   "$OPENCODE_BIN" api get /api/session/active 2>/dev/null | grep -qF "\"$1\""
 }
 
-# Безопасная остановка активной работы агента в сессии. Возвращает 0 ТОЛЬКО если
-# остановка подтверждена: сессия не числится исполняемой И клиентский процесс завершён.
-# Изменения в worktree НЕ трогаются: прерывается только исполнение, откат запрещён.
+# Безопасная остановка активной работы агента в сессии.
+# Согласованная семантика (fail-safe):
+#   return 0 — ТОЛЬКО если остановка ПОДТВЕРЖДЕНА: interrupt выполнен без ошибки
+#     (или останавливать нечего), клиентский процесс фактически завершён, сессия
+#     не числится в реестре активных исполнений.
+#   return 1 — остановка НЕ подтверждена, в т.ч. если interrupt вернул ошибку:
+#     ошибка API никогда молча не превращается в «успешную остановку», даже если
+#     последующие проверки выглядят позитивно (между ошибкой interrupt и состоянием
+#     реестра может быть расхождение, а исполнение может владеть другим клиентом).
+# Изменения в worktree не трогаются никогда: прерывается только исполнение.
 stop_active_run() { # <N> <SID>
-  local n="$1" sid="$2" pidf="$STATE_DIR/run-issue-$n.pid" pid="" err rc=0 i
+  local n="$1" sid="$2" pidf="$STATE_DIR/run-issue-$n.pid" pid="" err interrupt_failed=0
   if [ -f "$pidf" ]; then
     pid="$(cat "$pidf" 2>/dev/null || true)"
   fi
@@ -358,13 +365,13 @@ stop_active_run() { # <N> <SID>
     return 0
   fi
 
-  # 1) Серверный interrupt — ошибку НЕ игнорируем
+  # 1) Серверный interrupt — ошибку НЕ игнорируем; она решающая (см. семантику выше)
   if [ -n "$sid" ]; then
     if err="$("$OPENCODE_BIN" api post "/api/session/$sid/interrupt" 2>&1)"; then
       log "Issue #$n: interrupt сессии $sid выполнен: $(printf '%s' "$err" | head -c 120)"
     else
-      warn "Issue #$n: interrupt сессии $sid завершился ошибкой: $(printf '%s' "$err" | head -c 200)"
-      rc=1
+      warn "Issue #$n: interrupt сессии $sid завершился ошибкой (остановка не может считаться подтверждённой): $(printf '%s' "$err" | head -c 200)"
+      interrupt_failed=1
     fi
   fi
 
@@ -377,12 +384,17 @@ stop_active_run() { # <N> <SID>
     fi
   fi
 
-  # 3) Подтверждение: процесс завершён И сессия не исполняется
+  # 3) Подтверждение: процесс завершён И сессия не исполняется И interrupt не падал
+  local i alive
   i=0
   while [ "$i" -lt "$STOP_WAIT" ]; do
-    local alive=0
+    alive=0
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1
     if [ "$alive" = "0" ] && { [ -z "$sid" ] || ! oc_session_running "$sid"; }; then
+      if [ "$interrupt_failed" = "1" ]; then
+        warn "Issue #$n: косвенные признаки покоя есть, но interrupt завершился ошибкой — остановка НЕ подтверждена"
+        return 1
+      fi
       rm -f "$pidf"
       log "Issue #$n: остановка агента подтверждена (сессия idle, клиент завершён)"
       return 0
@@ -398,9 +410,10 @@ stop_active_run() { # <N> <SID>
 # Работают независимо от следования агента промпту: git сам выполняет хуки.
 # Хранятся локально в worktree (core.hooksPath через extensions.worktreeConfig),
 # в коммиты не попадают, на другие worktree не влияют.
-install_plan_guards() { # <N> <worktree> <revision> <repo> -> rc
-  local n="$1" wt="$2" rev="$3" repo="$4" gd hooks
+install_plan_guards() { # <N> <worktree> <revision> <repo> [mode=approve|fix]
+  local n="$1" wt="$2" rev="$3" repo="$4" mode="${5:-approve}" gd hooks
   [ -n "$wt" ] && [ -d "$wt" ] || { warn "guard: worktree '$wt' недоступен"; return 1; }
+  case "$mode" in approve|fix) : ;; *) warn "guard: неизвестный режим '$mode'"; return 1 ;; esac
   "$GIT_BIN" -C "$wt" config extensions.worktreeConfig true >/dev/null 2>&1 || return 1
   gd="$("$GIT_BIN" -C "$wt" rev-parse --git-dir 2>/dev/null)" || return 1
   case "$gd" in /*) : ;; *) gd="$wt/$gd" ;; esac
@@ -409,13 +422,13 @@ install_plan_guards() { # <N> <worktree> <revision> <repo> -> rc
   local tmpl rendered name
   tmpl="$PROMPTS_DIR/plan-guard.sh"
   [ -f "$tmpl" ] || { warn "guard: шаблон $tmpl не найден"; return 1; }
-  rendered="$(subst "$(cat "$tmpl")" ISSUE="$n" REVISION="$rev" REPO="$repo" GH="$GH")"
+  rendered="$(subst "$(cat "$tmpl")" ISSUE="$n" REVISION="$rev" REPO="$repo" GH="$GH" MODE="$mode")"
   for name in pre-commit pre-push; do
     printf '%s\n' "$rendered" > "$hooks/$name" || return 1
     chmod +x "$hooks/$name" || return 1
   done
   "$GIT_BIN" -C "$wt" config --worktree core.hooksPath "$hooks" >/dev/null 2>&1 || return 1
-  log "Issue #$n: технические guard'ы плана установлены в worktree (pre-commit/pre-push, revision $rev)"
+  log "Issue #$n: технические guard'ы плана установлены (mode=$mode, revision $rev, pre-commit/pre-push)"
   return 0
 }
 
