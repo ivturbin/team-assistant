@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Fake tmux для smoke-тестов оркестратора (Issue #13).
+
+Состояние: $FAKE_DATA/tmux.json (сессия -> окна); вызовы: $FAKE_DATA/tmux-calls.log.
+"""
+import json
+import os
+import sys
+import shlex
+
+DATA = os.environ["FAKE_DATA"]
+CALLS = os.path.join(DATA, "tmux-calls.log")
+SESSIONS_FILE = os.path.join(DATA, "tmux.json")
+
+
+def load():
+    if not os.path.exists(SESSIONS_FILE):
+        return {}
+    with open(SESSIONS_FILE) as f:
+        return json.load(f)
+
+
+def save(d):
+    with open(SESSIONS_FILE, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+
+
+def log_call():
+    with open(CALLS, "a") as f:
+        f.write(" ".join(shlex.quote(a) for a in sys.argv[1:]) + "\n")
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    log_call()
+    args = sys.argv[1:]
+    st = load()
+    cmd = args[0] if args else ""
+
+    if cmd == "has-session":
+        sys.exit(0 if args[2] in st else 1)
+
+    if cmd == "new-session":
+        name = args[args.index("-s") + 1]
+        win = args[args.index("-n") + 1] if "-n" in args else "0"
+        st.setdefault(name, {"windows": []})
+        if win not in st[name]["windows"]:
+            st[name]["windows"].append(win)
+        save(st)
+        return 0
+
+    if cmd == "new-window":
+        target = args[args.index("-t") + 1].split(":")[0]
+        win = args[args.index("-n") + 1]
+        sess = st.setdefault(target, {"windows": []})
+        if win in sess["windows"]:
+            sess["windows"].remove(win)
+        sess["windows"].append(win)
+        save(st)
+        return 0
+
+    if cmd == "kill-window":
+        target = args[args.index("-t") + 1]
+        sess, _, win = target.partition(":")
+        if sess in st:
+            st[sess]["windows"] = [w for w in st[sess]["windows"] if w != win]
+            save(st)
+        return 0
+
+    if cmd == "kill-session":
+        st.pop(args[args.index("-t") + 1], None)
+        save(st)
+        return 0
+
+    if cmd == "list-windows":
+        target = args[args.index("-t") + 1].split(":")[0]
+        for w in st.get(target, {"windows": []})["windows"]:
+            print(w)
+        return 0
+
+    if cmd in ("set", "set-option", "pipe-pane", "attach", "source-file"):
+        return 0
+
+    print(f"fake tmux: unsupported: {' '.join(args)}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    main()
