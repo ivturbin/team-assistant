@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Fake opencode для smoke-тестов оркестратора (Issue #13).
+
+Состояние сессий: $FAKE_DATA/sessions.json; вызовы: $FAKE_DATA/opencode-calls.log.
+run создаёт/использует сессию, пишет события JSON (включая sessionID) и фиксирует
+промпты — это позволяет проверять переключение Architect -> Coder в одной сессии.
+"""
+import json
+import os
+import sys
+import itertools
+import shlex
+
+DATA = os.environ["FAKE_DATA"]
+CALLS = os.path.join(DATA, "opencode-calls.log")
+
+
+def load(name, default):
+    p = os.path.join(DATA, name)
+    if not os.path.exists(p):
+        return default
+    with open(p) as f:
+        return json.load(f)
+
+
+def save(name, obj):
+    with open(os.path.join(DATA, name), "w") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+def log_call():
+    with open(CALLS, "a") as f:
+        f.write(" ".join(shlex.quote(a) for a in sys.argv[1:]) + "\n")
+
+
+def arg_val(args, flag, default=None):
+    return args[args.index(flag) + 1] if flag in args else default
+
+
+def next_sid(sessions):
+    n = len(sessions) + 1
+    sid = f"ses_fake{n:04d}"
+    return sid
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    log_call()
+    args = sys.argv[1:]
+    sessions = load("sessions.json", {})
+
+    if args[:1] == ["service"]:
+        print("http://127.0.0.1:1")
+        return 0
+
+    if args[:1] == ["models"]:
+        print("fake/test-model")
+        return 0
+
+    if args[:1] == ["mini"]:
+        print("fake mini client (attached, then exits in tests)")
+        return 0
+
+    if args[:2] == ["api", "get"]:
+        path = args[2]
+        parts = path.strip("/").split("/")
+        if parts == ["api", "info"]:
+            print('{"version":"fake"}')
+            return 0
+        sid = parts[2] if parts[:2] == ["api", "session"] and len(parts) == 3 else None
+        if sid and sid in sessions:
+            print(json.dumps({"data": sessions[sid]}))
+            return 0
+        print('{"error":"not found"}', file=sys.stderr)
+        return 1
+
+    if args[:2] == ["api", "post"]:
+        path = args[2]
+        body = arg_val(args, "-d", "{}")
+        payload = json.loads(body)
+        parts = path.strip("/").split("/")
+        if parts == ["api", "session"]:
+            sid = next_sid(sessions)
+            sessions[sid] = {"id": sid, "agent": payload.get("agent", ""),
+                             "prompts": []}
+        else:
+            sid = parts[2] if len(parts) > 2 else None
+            action = parts[3] if len(parts) > 3 else ""
+            if sid is None or sid not in sessions:
+                print('{"error":"session not found"}', file=sys.stderr)
+                return 1
+            if action == "agent":
+                sessions[sid]["agent"] = payload["agent"]
+            elif action == "model":
+                sessions[sid]["model"] = payload["model"]
+        save("sessions.json", sessions)
+        print(json.dumps({"data": sessions[sid]}))
+        return 0
+
+    if args[:2] == ["api", "delete"]:
+        path = args[2]
+        sid = path.strip("/").split("/")[2]
+        sessions.pop(sid, None)
+        save("sessions.json", sessions)
+        return 0
+
+    if args[:1] == ["run"]:
+        sid = arg_val(args, "--session")
+        agent = arg_val(args, "--agent")
+        model = arg_val(args, "-m")
+        prompt = args[-1] if args[-1] != "run" else ""
+        if sid is None:
+            sid = next_sid(sessions)
+        s = sessions.setdefault(sid, {"id": sid, "agent": "", "prompts": []})
+        if agent:
+            s["agent"] = agent
+        if model:
+            s["model"] = {"raw": model}
+        s["prompts"].append(prompt)
+        save("sessions.json", sessions)
+        print(json.dumps({"type": "text", "sessionID": sid,
+                          "part": {"text": "fake ack"}}))
+        return 0
+
+    print(f"fake opencode: unsupported: {' '.join(args)}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    main()

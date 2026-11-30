@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Fake gh для smoke-тестов оркестратора (Issue #13).
+
+Хранит состояние в $FAKE_DATA/issues.json, labels.json, prs.json;
+логирует все вызовы в $FAKE_DATA/gh-calls.log.
+Поддерживает ровно те подкоманды, которые использует orchestrate.sh/setup-labels.sh.
+"""
+import json
+import os
+import re
+import shlex
+import sys
+
+DATA = os.environ["FAKE_DATA"]
+CALLS = os.path.join(DATA, "gh-calls.log")
+
+
+def load(name, default):
+    p = os.path.join(DATA, name)
+    if not os.path.exists(p):
+        return default
+    with open(p) as f:
+        return json.load(f)
+
+
+def save(name, obj):
+    with open(os.path.join(DATA, name), "w") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+
+
+def log_call():
+    with open(CALLS, "a") as f:
+        f.write(" ".join(shlex.quote(a) for a in sys.argv[1:]) + "\n")
+
+
+def arg_val(args, flag, default=None):
+    return args[args.index(flag) + 1] if flag in args else default
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    log_call()
+    args = sys.argv[1:]
+    if args and args[0] == "--repo":
+        args = args[2:]
+
+    if args[:2] == ["auth", "status"]:
+        print("github.com authenticated (fake)")
+        return 0
+
+    issues = load("issues.json", {})
+    labels = load("labels.json", [])
+
+    if args[:2] == ["issue", "view"]:
+        num = args[2]
+        issue = issues.get(num)
+        if issue is None:
+            print(f"could not find issue {num}", file=sys.stderr)
+            return 1
+        field = arg_val(args, "--json")
+        expr = arg_val(args, "--jq", "")
+        if field == "labels":
+            sys.stdout.write("".join(n + "\n" for n in issue.get("labels", [])))
+        elif field == "comments":
+            for c in issue.get("comments", []):
+                body = c["body"].replace("\n", " ").replace("\t", " ").replace("\r", " ")
+                print(f"{c['id']}\t{body}")
+        elif field == "state":
+            print(issue.get("state", "OPEN"))
+        elif field == "title":
+            print(issue.get("title", ""))
+        elif field == "body":
+            print(issue.get("body", ""))
+        elif field == "number":
+            print(num)
+        else:
+            print("{}", file=sys.stderr)
+            return 1
+        return 0
+
+    if args[:2] == ["issue", "list"]:
+        want_label = arg_val(args, "--label")
+        for num in sorted(issues, key=int):
+            it = issues[num]
+            if it.get("state", "OPEN") == "OPEN" and (
+                want_label is None or want_label in it.get("labels", [])
+            ):
+                print(num)
+        return 0
+
+    if args[:2] == ["issue", "edit"]:
+        num = args[2]
+        issue = issues.setdefault(num, {"labels": [], "comments": [], "state": "OPEN"})
+        add = arg_val(args, "--add-label")
+        rem = arg_val(args, "--remove-label")
+        if add and add not in issue["labels"]:
+            issue["labels"].append(add)
+        if rem and rem in issue["labels"]:
+            issue["labels"].remove(rem)
+        save("issues.json", issues)
+        return 0
+
+    if args[:2] == ["issue", "comment"]:
+        num = args[2]
+        body_file = arg_val(args, "--body-file")
+        with open(body_file) as f:
+            body = f.read()
+        issue = issues.setdefault(num, {"labels": [], "comments": [], "state": "OPEN"})
+        cid = max([c["id"] for c in issue["comments"]], default=2000) + 1
+        issue["comments"].append({"id": cid, "body": body})
+        save("issues.json", issues)
+        print(f"fake-issue-comment/{cid}")
+        return 0
+
+    if args[:2] == ["label", "list"]:
+        sys.stdout.write("".join(n + "\n" for n in labels))
+        return 0
+
+    if args[:2] == ["label", "create"]:
+        name = args[2]
+        if name not in labels:
+            labels.append(name)
+        save("labels.json", labels)
+        return 0
+
+    if args[:2] == ["pr", "list"]:
+        head = arg_val(args, "--head")
+        prs = load("prs.json", {})
+        pr = prs.get(head or "")
+        print(pr["url"] if pr else "")
+        return 0
+
+    if args[:2] == ["pr", "merge"]:
+        print("FAKE GH MUST NOT BE REACHED: gh pr merge was blocked by gh_safe",
+              file=sys.stderr)
+        return 99
+
+    m = re.match(r"^repo$", " ".join(args))
+    print(f"fake-gh: unsupported command: {' '.join(args)}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    main()
