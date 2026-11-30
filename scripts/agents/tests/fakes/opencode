@@ -75,6 +75,10 @@ def main():
             if os.environ.get("FAKE_ACTIVE_JUNK") == "1":
                 print("not-a-json-response")
                 return 0
+            body = os.environ.get("FAKE_ACTIVE_BODY")
+            if body is not None:
+                print(body)
+                return 0
             busy_map = {}
             force_busy = os.environ.get("FAKE_BUSY", "0") == "1"
             for sid, s in sessions.items():

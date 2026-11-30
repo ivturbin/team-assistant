@@ -750,16 +750,37 @@ expect_eq "S2f: утверждение rev2 восстанавливает по�
 P18="$(python3 -c "import json;print(len(json.load(open('$FAKE_DATA/sessions.json'))['$SID18']['prompts']))")"
 if [ "$P18" -ge 2 ]; then ok "S2f: реализация стартовала только после утверждения"; else bad "S2f: промптов мало: $P18"; fi
 
-begin "S14 oc_session_running: три различимых состояния"
+begin "S14 oc_session_running: настоящий JSON-парсер, три различимых состояния"
 new_env
 # создаём заведомо активную сессию
 "$OPENCODE_BIN" run --format json "busy marker" >/dev/null 2>&1
 SID14S="$(python3 -c "import json;print(sorted(json.load(open('$FAKE_DATA/sessions.json')))[0])")"
 probe() { bash -c "source '$AGENTS_DIR/lib.sh'; oc_session_running '$1' && echo 0 || echo \$?"; }
-expect_eq "активная сессия -> 0" "0" "$(probe "$SID14S")"
+probe_body() { # <sid> <raw-body>
+  bash -c "source '$AGENTS_DIR/lib.sh'; FAKE_ACTIVE_BODY='$2' oc_session_running '$1' && echo 0 || echo \$?"
+}
+expect_eq "активная сессия (реестр) -> 0" "0" "$(probe "$SID14S")"
 "$OPENCODE_BIN" api post "/api/session/$SID14S/interrupt" >/dev/null 2>&1
-expect_eq "после interrupt (idle) -> 1" "1" "$(probe "$SID14S")"
-expect_eq "несуществующая сессия тоже -> 1 (успешный ответ, записи нет)" "1" "$(probe ses_absent)"
+expect_eq "корректный пустой data (реестр после interrupt) -> 1" "1" "$(probe "$SID14S")"
+expect_eq "корректный пустой data (явный body) -> 1" "1" "$(probe_body sid_x '{"data": {}}')"
+expect_eq "полная структура с другой сессией -> 1" "1" \
+  "$(probe_body sid_x '{"data":{"other_sid":{"type":"running"}}}')"
+# структурно некорректные ответы: всегда 2, никогда 1
+expect_eq '{"data": null} -> 2' "2" "$(probe_body sid_x '{"data": null}')"
+expect_eq '{"data": []} -> 2' "2" "$(probe_body sid_x '{"data": []}')"
+expect_eq '{"data": "sid_x"} -> 2' "2" "$(probe_body sid_x '{"data": "sid_x"}')"
+expect_eq 'отсутствие data -> 2' "2" "$(probe_body sid_x '{"foo": 1}')"
+expect_eq 'root не object -> 2' "2" "$(probe_body sid_x '[{"data": {}}]')"
+expect_eq 'значения data не objects -> 2' "2" "$(probe_body sid_x '{"data":{"ses_a":"running"}}')"
+expect_eq 'not-json -> 2' "2" "$(probe_body sid_x 'not-a-json')"
+expect_eq 'JSON с мусором после объекта -> 2' "2" "$(probe_body sid_x '{"data":{}}garbage')"
+expect_eq 'пустое тело -> 2' "2" "$(probe_body sid_x '')"
+# SID только в строковом значении, но НЕ среди ключей data -> 1 (прежний grep дал бы 0)
+expect_eq "sid в строковом значении, нет среди ключей data -> 1" "1" \
+  "$(probe_body ses_target '{"data":{"other":{"type":"running"}},"note":"ссылка на ses_target в тексте"}')"
+expect_eq "sid в строковом значении при пустом data -> 1" "1" \
+  "$(probe_body ses_target '{"data":{},"note":"ses_target"}')"
+# недоступный API / бинарник
 export FAKE_ACTIVE_FAIL=1
 expect_eq "ошибка API -> 2 (не 1!)" "2" "$(probe "$SID14S")"
 unset FAKE_ACTIVE_FAIL
@@ -768,6 +789,23 @@ expect_eq "некорректный (не-JSON) ответ -> 2" "2" "$(probe "$
 unset FAKE_ACTIVE_JUNK
 expect_eq "полностью недоступный сервис -> 2" "2" \
   "$(OPENCODE_BIN="$ENV_ROOT/bin/no-such-opencode" bash -c "source '$AGENTS_DIR/lib.sh'; oc_session_running ses_x && echo 0 || echo \$?")"
+
+begin "S15 stop_active_run интеграция: невалидная структура GET не подтверждает остановку"
+new_env
+mkdir -p "$STATE_DIR"
+export STOP_WAIT=2
+"$OPENCODE_BIN" run --format json "x" >/dev/null 2>&1
+SID15S="$(python3 -c "import json;print(sorted(json.load(open('$FAKE_DATA/sessions.json')))[0])")"
+"$OPENCODE_BIN" api post "/api/session/$SID15S/interrupt" >/dev/null 2>&1  # interrupt OK, idle
+STB="$ENV_ROOT/stop.sh"
+printf "source '%s'\nstop_active_run 15 '%s'\n" "$AGENTS_DIR/lib.sh" "$SID15S" > "$STB"
+stoprc() { FAKE_ACTIVE_BODY="$1" bash "$STB" >/dev/null 2>&1; echo $?; }
+expect_eq 'stop при {"data": null} -> не подтверждено (1)' "1" "$(stoprc '{"data": null}')"
+expect_eq 'stop при {"data": []} -> не подтверждено (1)' "1" "$(stoprc '{"data": []}')"
+expect_eq 'stop при невалидном JSON -> не подтверждено (1)' "1" "$(stoprc 'garbage{')"
+expect_eq 'stop при ошибке API -> не подтверждено (1)' "1" \
+  "$(FAKE_ACTIVE_FAIL=1 bash "$STB" >/dev/null 2>&1; echo $?)"
+expect_eq 'control: валидный пустой data -> подтверждено (0)' "0" "$(stoprc '{"data": {}}')"
 
 echo
 echo "Итог smoke: PASS=$PASS FAIL=$FAIL"

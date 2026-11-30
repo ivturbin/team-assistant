@@ -339,23 +339,64 @@ oc_extract_session_id() { # <log>
 : "${STOP_WAIT:=8}"   # секунд ожидания подтверждения остановки
 
 # Активные исполнения на сервере: /api/session/active -> {"data":{"ses_x":{"type":"running"}}}
+# Разбор — настоящий JSON-парсер (python3), НЕ подстроки grep:
+#   - тело ответа читается отдельно, stderr — отдельно (диагностика в ACTIVE_LAST_ERROR);
+#   - успех (0/1) возможен только при валидном JSON: корень — object, поле "data"
+#     существует и является object, значения data — objects;
+#   - активность = наличие SID именно среди КЛЮЧЕЙ data.
 # Три состояния (код возврата):
-#   0 — API ответил успешно, сессия активна (исполняется);
-#   1 — API ответил успешно, сессия НЕ активна (подтверждённое отсутствие в реестре);
-#   2 — API недоступен или ответ некорректен (невозможно определить состояние).
+#   0 — API ответил успешно, структура валидна, сессия активна;
+#   1 — API ответил успешно, структура валидна, сессия НЕ активна (подтверждённое
+#       отсутствие среди ключей data);
+#   2 — API недоступен, ответ невалиден/структурно некорректен или парсер недоступен
+#       (состояние не определимо — НЕ трактуется как «не активна»).
+ACTIVE_LAST_ERROR=""
 oc_session_running() { # <SID>
-  local out
-  if ! out="$("$OPENCODE_BIN" api get /api/session/active 2>&1)"; then
-    return 2
+  local out prc=2
+  ACTIVE_LAST_ERROR=""
+  local errf=""
+  if [ -d "$STATE_DIR" ]; then
+    errf="$STATE_DIR/active-get.stderr.tmp"
   fi
-  # Минимальная валидация структуры: без поля "data" ответ некорректен
-  if ! printf '%s' "$out" | grep -qE '"data"[[:space:]]*:'; then
-    return 2
+  if [ -n "$errf" ]; then
+    if ! out="$("$OPENCODE_BIN" api get /api/session/active 2>"$errf")"; then
+      ACTIVE_LAST_ERROR="$(head -c 300 "$errf" 2>/dev/null || true)"
+      return 2
+    fi
+  else
+    if ! out="$("$OPENCODE_BIN" api get /api/session/active 2>/dev/null)"; then
+      ACTIVE_LAST_ERROR="api call failed (no STATE_DIR for stderr capture)"
+      return 2
+    fi
   fi
-  if printf '%s' "$out" | grep -qF "\"$1\""; then
-    return 0
+  if printf '%s' "$out" | python3 -c '
+import json, sys
+sid = sys.argv[1]
+try:
+    doc = json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(2)
+if not isinstance(doc, dict):
+    sys.exit(2)
+if "data" not in doc:
+    sys.exit(2)
+data = doc["data"]
+if not isinstance(data, dict):
+    sys.exit(2)
+for v in data.values():
+    if not isinstance(v, dict):
+        sys.exit(2)
+sys.exit(0 if sid in data else 1)
+' "$1" 2>/dev/null; then
+    prc=0
+  else
+    prc=$?
   fi
-  return 1
+  case "$prc" in
+    0|1) return "$prc" ;;
+    *)   ACTIVE_LAST_ERROR="${ACTIVE_LAST_ERROR:+$ACTIVE_LAST_ERROR; }json parse/structure rejected (rc=$prc)"
+         return 2 ;;
+  esac
 }
 
 # Безопасная остановка активной работы агента в сессии.
@@ -368,7 +409,8 @@ oc_session_running() { # <SID>
 #     некорректный ответ GET). Неопределимость никогда не трактуется как «не активна».
 # Изменения в worktree не трогаются никогда: прерывается только исполнение.
 stop_active_run() { # <N> <SID>
-  local n="$1" sid="$2" pidf="$STATE_DIR/run-issue-$n.pid" pid="" err interrupt_failed=0
+  local n="$1" sid="$2" pid="" err interrupt_failed=0
+  local pidf="$STATE_DIR/run-issue-$n.pid"
   if [ -f "$pidf" ]; then
     pid="$(cat "$pidf" 2>/dev/null || true)"
   fi
@@ -401,14 +443,14 @@ stop_active_run() { # <N> <SID>
   # 3) Подтверждение: процесс завершён И сессия ПОДТВРЖДЁННО не активна (state=1)
   #    И interrupt не падал. state=2 (GET недоступен/некорректен) — не подтверждение.
   local i alive state
+  state=2
   i=0
   while [ "$i" -lt "$STOP_WAIT" ]; do
     alive=0
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=1
     state=1
     if [ -n "$sid" ]; then
-      oc_session_running "$sid"
-      state=$?
+      oc_session_running "$sid" && state=0 || state=$?
     fi
     if [ "$alive" = "0" ] && [ "$state" = "1" ]; then
       if [ "$interrupt_failed" = "1" ]; then
@@ -423,7 +465,7 @@ stop_active_run() { # <N> <SID>
     i=$((i+1))
   done
   case "$state" in
-    2) warn "Issue #$n: состояние сессии НЕ УДАЛОСЬ подтвердить за ${STOP_WAIT}s (GET /api/session/active недоступен или отвечает некорректно) — остановка НЕ подтверждена" ;;
+    2) warn "Issue #$n: состояние сессии НЕ УДАЛОСЬ подтвердить за ${STOP_WAIT}s (GET /api/session/active недоступен или ответил невалидно) — остановка НЕ подтверждена${ACTIVE_LAST_ERROR:+; детали: ${ACTIVE_LAST_ERROR}}" ;;
     0) warn "Issue #$n: остановка НЕ подтверждена за ${STOP_WAIT}s (сессия ${sid:-?} всё ещё активна)" ;;
     *) warn "Issue #$n: остановка НЕ подтверждена за ${STOP_WAIT}s (клиентский процесс ${pid:-?} не завершён)" ;;
   esac
